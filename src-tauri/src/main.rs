@@ -244,6 +244,73 @@ async fn process_canvas(
     })
 }
 
+/// Where an image sent for handwriting recognition sits in canvas space.
+///
+/// The frontend renders the strokes off-screen cropped to the drawing, so a
+/// pixel `(px, py)` of that image is canvas point
+/// `(origin_x + px / scale, origin_y + py / scale)` whatever the current
+/// zoom and pan.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImageFrame {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageFrame {
+    fn to_canvas_region(&self, item: &llm::RecognizedText) -> ocr::TextRegion {
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let height = item.height / scale;
+        ocr::TextRegion {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: item.text.clone(),
+            bounds: ocr::TextBounds {
+                x: self.origin_x + item.x / scale,
+                y: self.origin_y + item.y / scale,
+                width: item.width / scale,
+                height,
+            },
+            // The model gives no score; it is far better than the placeholder
+            // fallback but still a reading, not typed text.
+            confidence: 0.9,
+            font_size_estimate: (height * 0.8).clamp(8.0, 72.0),
+        }
+    }
+}
+
+/// Read the handwriting in an off-screen render of the strokes with a vision
+/// model and make the result the OCR text.
+///
+/// Replaces `AppState.ocr_text` wholesale, like `process_canvas` does, so it
+/// must run *after* that in the same analysis. On error the OCR result is left
+/// as it was.
+#[tauri::command]
+async fn recognize_handwriting(
+    state: State<'_, AppState>,
+    image_data: String,
+    frame: ImageFrame,
+) -> Result<Vec<ocr::TextRegion>, String> {
+    let config = {
+        let guard = state.llm_config.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+
+    println!(
+        "[OCR] recognize_handwriting: {}x{} image at ({:.0}, {:.0}) scale {:.2}",
+        frame.width, frame.height, frame.origin_x, frame.origin_y, frame.scale
+    );
+    let items = llm::recognize_handwriting(&image_data, frame.width, frame.height, &config).await?;
+    let regions: Vec<ocr::TextRegion> =
+        items.iter().map(|item| frame.to_canvas_region(item)).collect();
+    println!("[OCR] Vision read {} text items", regions.len());
+
+    let mut ocr_state = state.ocr_text.lock().map_err(|e| e.to_string())?;
+    *ocr_state = regions.clone();
+    Ok(regions)
+}
+
 /// Use LLM to enhance and format the diagram structure
 #[tauri::command]
 async fn enhance_with_llm(
@@ -654,6 +721,7 @@ fn main() {
             get_strokes,
             process_canvas,
             enhance_with_llm,
+            recognize_handwriting,
             update_text_labels,
             sync_text_annotations,
             update_shape_type,
@@ -735,6 +803,25 @@ mod tests {
         assert_eq!(region.bounds.height, 20.0);
         assert_eq!(region.font_size_estimate, 14.0);
         assert_eq!(region.confidence, 1.0);
+    }
+
+    #[test]
+    fn test_image_pixels_map_back_to_canvas_space() {
+        let frame = ImageFrame { origin_x: 100.0, origin_y: 50.0, scale: 2.0, width: 400, height: 200 };
+        let item = llm::RecognizedText {
+            text: "Start".to_string(),
+            x: 40.0,
+            y: 20.0,
+            width: 60.0,
+            height: 30.0,
+        };
+
+        let region = frame.to_canvas_region(&item);
+
+        assert_eq!(region.text, "Start");
+        assert_eq!((region.bounds.x, region.bounds.y), (120.0, 60.0));
+        assert_eq!((region.bounds.width, region.bounds.height), (30.0, 15.0));
+        assert_eq!(region.font_size_estimate, 12.0);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { useStore } from '../store';
-import type { ProcessingResult } from '../store';
+import type { ProcessingResult, TextRegion } from '../store';
 import { api } from './api';
+import { renderForRecognition } from './imageExport';
 
 function getCanvas(): HTMLCanvasElement {
   const canvas = document.querySelector('.drawing-canvas') as HTMLCanvasElement | null;
@@ -40,13 +41,37 @@ export async function ensureAnalyzed(
   }
 
   const canvas = getCanvas();
-  const result = await api.processCanvas(
+  let result = await api.processCanvas(
     canvas.toDataURL('image/png'),
     canvas.width,
     canvas.height
   );
 
+  if (useStore.getState().readHandwriting) {
+    result = { ...result, text_regions: await readHandwriting(result.text_regions) };
+  }
+
   setProcessingResult(result);
   setAnalysisStale(false);
   return result;
+}
+
+/**
+ * Replace the OCR text with what a vision model reads off the strokes. Runs
+ * after `processCanvas`, which overwrote the backend's OCR text; on failure
+ * that OCR result stands and the user is told why, but the analysis itself
+ * still succeeds — the shapes do not depend on it.
+ */
+async function readHandwriting(ocrRegions: TextRegion[]): Promise<TextRegion[]> {
+  const { strokes, theme } = useStore.getState();
+  const render = renderForRecognition(strokes, theme);
+  if (!render) return ocrRegions;
+
+  try {
+    return await api.recognizeHandwriting(render.dataUrl, render.frame);
+  } catch (error) {
+    console.error('Handwriting recognition failed:', error);
+    alert(`Reading handwriting with AI failed, so the OCR result is used.\n\n${error}`);
+    return ocrRegions;
+  }
 }

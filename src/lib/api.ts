@@ -21,6 +21,15 @@ export interface Backup extends CanvasData {
   version: number;
 }
 
+/** Mirrors the Rust `ImageFrame`: where an off-screen render sits in canvas space. */
+export interface ImageFrame {
+  origin_x: number;
+  origin_y: number;
+  scale: number;
+  width: number;
+  height: number;
+}
+
 export interface ExportOptions {
   filename: string;
   include_grid: boolean;
@@ -107,6 +116,14 @@ export const api = {
   /** Drop a spurious detection so it stays out of the export. Returns all shapes. */
   async deleteShape(shapeId: string): Promise<DetectedShape[]> {
     return safeInvoke('delete_shape', { shapeId });
+  },
+
+  /**
+   * Read the handwriting in an off-screen render of the strokes with a vision
+   * model. Replaces the backend's OCR text and returns it in canvas space.
+   */
+  async recognizeHandwriting(imageData: string, frame: ImageFrame): Promise<TextRegion[]> {
+    return safeInvoke('recognize_handwriting', { imageData, frame });
   },
 
   // LLM

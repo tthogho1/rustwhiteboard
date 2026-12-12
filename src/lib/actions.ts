@@ -5,6 +5,7 @@ import { ensureAnalyzed, syncCanvas } from './pipeline';
 import { clearAutosave } from './autosave';
 import { renderPngDataUrl, type ExportSource } from './imageExport';
 import { toSvg } from './svg';
+import { buildAiLayout } from './aiLayout';
 import { withMeasuredSize } from './text';
 import type { ExportOptions } from './api';
 
@@ -103,13 +104,18 @@ export async function exportDrawio(): Promise<void> {
  * they get the straightened geometry, otherwise the freehand strokes.
  */
 function exportSource(): ExportSource {
-  const { strokes, textAnnotations, theme, cleanupView, processingResult } = useStore.getState();
+  const state = useStore.getState();
+  const { strokes, textAnnotations, theme, cleanupView, aiLayoutView, processingResult } = state;
   const shapes = processingResult?.shapes ?? [];
+  const aiStructure = aiLayoutView ? currentAiStructure(state) : null;
 
   return {
     strokes,
     textAnnotations,
     cleanShapes: cleanupView && shapes.length > 0 ? shapes : null,
+    aiLayout: aiStructure
+      ? buildAiLayout(aiStructure, processingResult?.text_regions ?? [], textAnnotations)
+      : null,
     theme,
   };
 }

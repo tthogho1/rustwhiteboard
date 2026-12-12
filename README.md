@@ -86,10 +86,16 @@ cargo test  --manifest-path src-tauri/Cargo.toml --features openai
    - Select **OpenAI** → paste your API key → choose a model → click **✅ Apply**.
    - Or select **Ollama** → enter model name (e.g. `llama2`) → **✅ Apply**.
    - Or leave on **Built-in (Rules)** for zero-config rule-based enhancement.
+   - With OpenAI selected you can also tick **Read handwriting with AI on Analyze**: each Analyze
+     then sends an image of your strokes to OpenAI and uses the text it reads as the labels, instead
+     of the `[Handwritten text]` placeholders a build without Tesseract produces. Needs a vision
+     model (GPT-4o / GPT-4o Mini / GPT-4 Turbo, not GPT-3.5).
 5. Click **🤖 Format** to enhance the diagram with AI. Afterwards an **Export AI version** checkbox appears
    next to the button; while it is ticked, **Export .drawio** (and the preview's XML tab) writes the
    AI-formatted layout instead of the detected shapes. Editing the canvas makes the AI result out of
    date — the export then falls back to the detected shapes and tells you to run Format again.
+   Format also switches on the **🧩 AI layout view** (`A`), which draws the formatted diagram on the
+   canvas as it will be exported, over a faint copy of your strokes. PNG/SVG exports follow it.
 6. Click **👁️ Preview** to see the result.
 7. Click **📥 .drawio** to export for editing in diagrams.net.
 

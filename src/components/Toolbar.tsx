@@ -37,6 +37,8 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     setShowDetection,
     cleanupView,
     setCleanupView,
+    aiLayoutView,
+    setAiLayoutView,
     fontSize,
     setFontSize,
     processingResult,
@@ -55,6 +57,8 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     setAiFormat,
     useAiFormat,
     setUseAiFormat,
+    readHandwriting,
+    setReadHandwriting,
   } = useStore();
   const aiStructure = useStore(currentAiStructure);
 
@@ -91,11 +95,42 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     '#888888',
   ];
 
+  const buildLlmConfig = useCallback(
+    (): LlmConfig => ({
+      backend: llmBackend,
+      model_name: llmModelName,
+      temperature: 0.7,
+      max_tokens: 2048,
+      context_size: 4096,
+      ...(llmBackend === 'openai' && llmApiKey ? { api_key: llmApiKey } : {}),
+      ...(llmBackend === 'ollama' ? { ollama_url: 'http://localhost:11434' } : {}),
+    }),
+    [llmBackend, llmApiKey, llmModelName]
+  );
+
+  /** Push the settings if they changed since the last push (or Apply was never
+   *  clicked). Returns false, having told the user, if that failed. */
+  const ensureLlmConfigured = useCallback(async (): Promise<boolean> => {
+    if (llmConfigured) return true;
+    try {
+      await api.configureLlm(buildLlmConfig());
+      setLlmConfigured(true);
+      return true;
+    } catch (error) {
+      console.error('LLM auto-configure failed:', error);
+      alert(`LLM configuration failed: ${error}`);
+      return false;
+    }
+  }, [llmConfigured, buildLlmConfig]);
+
   const handleProcess = useCallback(async () => {
     if (strokes.length === 0) {
       alert('Please draw something first!');
       return;
     }
+    // Reading handwriting uses the LLM settings, so they must have reached
+    // the backend — same as Format.
+    if (readHandwriting && !(await ensureLlmConfigured())) return;
 
     setProcessing(true);
     try {
@@ -107,20 +142,11 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     } finally {
       setProcessing(false);
     }
-  }, [strokes, setProcessing, onTogglePreview]);
+  }, [strokes, readHandwriting, ensureLlmConfigured, setProcessing, onTogglePreview]);
 
   const handleConfigureLlm = useCallback(async () => {
     try {
-      const config: LlmConfig = {
-        backend: llmBackend,
-        model_name: llmModelName,
-        temperature: 0.7,
-        max_tokens: 2048,
-        context_size: 4096,
-        ...(llmBackend === 'openai' && llmApiKey ? { api_key: llmApiKey } : {}),
-        ...(llmBackend === 'ollama' ? { ollama_url: 'http://localhost:11434' } : {}),
-      };
-      await api.configureLlm(config);
+      await api.configureLlm(buildLlmConfig());
       setLlmConfigured(true);
       setShowLlmSettings(false);
       alert(`LLM configured: ${llmBackend} / ${llmModelName}`);
@@ -128,7 +154,7 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
       console.error('LLM configuration failed:', error);
       alert(`LLM configuration failed: ${error}`);
     }
-  }, [llmBackend, llmApiKey, llmModelName]);
+  }, [llmBackend, llmModelName, buildLlmConfig]);
 
   const handleEnhanceWithLLM = useCallback(async () => {
     if (strokes.length === 0) {
@@ -137,25 +163,7 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     }
 
     // Auto-configure if not yet configured
-    if (!llmConfigured) {
-      try {
-        const config: LlmConfig = {
-          backend: llmBackend,
-          model_name: llmModelName,
-          temperature: 0.7,
-          max_tokens: 2048,
-          context_size: 4096,
-          ...(llmBackend === 'openai' && llmApiKey ? { api_key: llmApiKey } : {}),
-          ...(llmBackend === 'ollama' ? { ollama_url: 'http://localhost:11434' } : {}),
-        };
-        await api.configureLlm(config);
-        setLlmConfigured(true);
-      } catch (error) {
-        console.error('LLM auto-configure failed:', error);
-        alert(`LLM configuration failed: ${error}`);
-        return;
-      }
-    }
+    if (!(await ensureLlmConfigured())) return;
 
     setProcessing(true);
     try {
@@ -169,6 +177,8 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
       const structure = await api.enhanceWithLlm(llmPrompt);
       console.log('LLM Enhancement result:', structure);
       setAiFormat({ structure, basis });
+      // Show it straight away, on the canvas where it can be compared.
+      setAiLayoutView(true);
 
       const generator = structure.metadata?.generator;
       const fallbackNote =
@@ -191,7 +201,7 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     } finally {
       setProcessing(false);
     }
-  }, [strokes, llmPrompt, llmBackend, llmApiKey, llmModelName, llmConfigured, setProcessing, setAiFormat, onTogglePreview]);
+  }, [strokes, llmPrompt, ensureLlmConfigured, setProcessing, setAiFormat, setAiLayoutView, onTogglePreview]);
 
   const handleApplyStyleToSelection = useCallback(() => {
     restyleSelected({ color: penColor, width: penWidth });
@@ -349,6 +359,14 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
             title="Clean-up view: draw the detected shapes straightened (C)"
           >
             ✨
+          </button>
+          <button
+            className={`toolbar-btn ${aiLayoutView && aiStructure ? 'active' : ''}`}
+            onClick={() => setAiLayoutView(!aiLayoutView)}
+            disabled={!aiStructure}
+            title="AI layout view: draw the 🤖 Format result as it will be exported (A)"
+          >
+            🧩
           </button>
         </div>
         <span className="zoom-value">{Math.round(zoom * 100)}%</span>
@@ -577,8 +595,11 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
                 <select
                   value={llmBackend}
                   onChange={e => {
-                    setLlmBackend(e.target.value as LlmConfig['backend']);
+                    const backend = e.target.value as LlmConfig['backend'];
+                    setLlmBackend(backend);
                     setLlmConfigured(false);
+                    // Reading handwriting is an OpenAI feature.
+                    if (backend !== 'openai') setReadHandwriting(false);
                   }}
                   style={{ display: 'block', width: '100%', padding: '4px', marginTop: '2px' }}
                 >
@@ -620,6 +641,21 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
                       <option value="gpt-4o-mini">GPT-4o Mini</option>
                       <option value="gpt-3.5-turbo">GPT-3.5 Turbo</option>
                     </select>
+                  </label>
+                  <label
+                    style={{ display: 'flex', gap: '6px', alignItems: 'flex-start', marginBottom: '6px', fontSize: '12px' }}
+                    title="Each Analyze sends an image of the strokes to OpenAI. Needs a vision model (not GPT-3.5)."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={readHandwriting}
+                      onChange={e => setReadHandwriting(e.target.checked)}
+                    />
+                    <span>
+                      Read handwriting with AI on Analyze
+                      <br />
+                      <small style={{ opacity: 0.7 }}>Sends an image of the drawing to OpenAI</small>
+                    </span>
                   </label>
                 </>
               )}

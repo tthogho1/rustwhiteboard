@@ -1,6 +1,7 @@
 import { getStroke } from 'perfect-freehand';
 import type { DetectedShape, ProcessingResult, Stroke, TextAnnotation, Theme } from '../store';
 import { fontFor, LINE_HEIGHT } from './text';
+import { AI_LABEL_FONT_SIZE, cornerRadius, nodePolygon, type AiLayout, type LaidOutNode } from './aiLayout';
 
 /** perfect-freehand settings. Shared so the canvas, PNG and SVG all agree. */
 export const FREEHAND_OPTIONS = {
@@ -309,4 +310,116 @@ export function consumedStrokeIds(shapes: DetectedShape[]): Set<string> {
 export function leftoverStrokes(strokes: Stroke[], shapes: DetectedShape[]): Stroke[] {
   const consumed = consumedStrokeIds(shapes);
   return strokes.filter(s => !consumed.has(s.id));
+}
+
+// ---------------------------------------------------------------------------
+// AI layout view
+// ---------------------------------------------------------------------------
+
+/** Colours for nodes whose style names none, and for text. */
+export function aiThemeColors(theme: Theme) {
+  return theme === 'dark'
+    ? { fill: '#2a2a2a', stroke: '#e0e0e0', text: '#e0e0e0', labelOnFill: '#1a1a1a', background: '#1a1a1a' }
+    : { fill: '#ffffff', stroke: '#333333', text: '#333333', labelOnFill: '#333333', background: '#ffffff' };
+}
+
+function pathForNode(ctx: CanvasRenderingContext2D, node: LaidOutNode) {
+  const { x, y, width, height } = node.rect;
+  ctx.beginPath();
+
+  const polygon = nodePolygon(node.rect, node.kind);
+  if (polygon) {
+    ctx.moveTo(polygon[0][0], polygon[0][1]);
+    for (const [px, py] of polygon.slice(1)) ctx.lineTo(px, py);
+    ctx.closePath();
+  } else if (node.kind === 'ellipse') {
+    ctx.ellipse(x + width / 2, y + height / 2, width / 2, height / 2, 0, 0, Math.PI * 2);
+  } else if (node.kind === 'rounded' && typeof ctx.roundRect === 'function') {
+    // roundRect is missing from older WebKit; fall through to a plain rect there.
+    ctx.roundRect(x, y, width, height, cornerRadius(node.rect));
+  } else {
+    ctx.rect(x, y, width, height);
+  }
+}
+
+/** Multi-line text centred on a point. */
+function centredText(ctx: CanvasRenderingContext2D, text: string, cx: number, cy: number, size: number) {
+  const lines = text.split('\n');
+  const lineHeight = size * LINE_HEIGHT;
+  const top = cy - ((lines.length - 1) * lineHeight) / 2;
+  lines.forEach((line, i) => ctx.fillText(line, cx, top + i * lineHeight));
+}
+
+/**
+ * Draw an AI Format result the way the .drawio export will lay it out: nodes
+ * with their styles' shapes and colours, straight edges, and the text the
+ * export adds as free-standing cells. The caller decides what goes under it.
+ */
+export function drawAiLayout(
+  ctx: CanvasRenderingContext2D,
+  layout: AiLayout,
+  view: View,
+  theme: Theme
+) {
+  const colors = aiThemeColors(theme);
+
+  begin(ctx, view);
+  ctx.lineWidth = screenUnits(1.5, view);
+  ctx.lineJoin = 'round';
+
+  // Edges first so nodes sit on top of their ends.
+  for (const edge of layout.edges) {
+    ctx.strokeStyle = colors.stroke;
+    ctx.fillStyle = colors.stroke;
+    ctx.beginPath();
+    ctx.moveTo(edge.x1, edge.y1);
+    ctx.lineTo(edge.x2, edge.y2);
+    ctx.stroke();
+    if (edge.arrow) {
+      drawArrowHead(ctx, edge.x1, edge.y1, edge.x2, edge.y2, screenUnits(10, view));
+    }
+  }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = fontFor(AI_LABEL_FONT_SIZE);
+
+  for (const node of layout.nodes) {
+    pathForNode(ctx, node);
+    ctx.fillStyle = node.fill ?? colors.fill;
+    ctx.fill();
+    ctx.strokeStyle = node.stroke ?? colors.stroke;
+    ctx.stroke();
+
+    if (node.label) {
+      // Pastel fills from the style presets need dark text even in dark mode.
+      ctx.fillStyle = node.fill ? colors.labelOnFill : colors.text;
+      const [cx, cy] = [node.rect.x + node.rect.width / 2, node.rect.y + node.rect.height / 2];
+      centredText(ctx, node.label, cx, cy, AI_LABEL_FONT_SIZE);
+    }
+  }
+
+  for (const edge of layout.edges) {
+    if (!edge.label) continue;
+    const mx = (edge.x1 + edge.x2) / 2;
+    const my = (edge.y1 + edge.y2) / 2;
+    const width = ctx.measureText(edge.label).width + 6;
+    const height = AI_LABEL_FONT_SIZE * LINE_HEIGHT;
+    ctx.fillStyle = colors.background;
+    ctx.fillRect(mx - width / 2, my - height / 2, width, height);
+    ctx.fillStyle = colors.text;
+    centredText(ctx, edge.label, mx, my, AI_LABEL_FONT_SIZE);
+  }
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  for (const text of layout.looseText) {
+    ctx.font = fontFor(text.fontSize);
+    ctx.fillStyle = text.color ?? colors.text;
+    text.text.split('\n').forEach((line, i) => {
+      ctx.fillText(line, text.x, text.y + i * text.fontSize * LINE_HEIGHT);
+    });
+  }
+
+  ctx.restore();
 }

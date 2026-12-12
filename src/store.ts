@@ -196,6 +196,10 @@ interface StoreState {
   aiFormat: AiFormat | null;
   /** Export the AI Format result instead of the detected shapes when it is current. */
   useAiFormat: boolean;
+  /** On Analyze, read handwriting with the OpenAI vision model instead of OCR.
+   *  Only meaningful with the OpenAI backend; the settings panel clears it when
+   *  another backend is picked. */
+  readHandwriting: boolean;
 
   // UI state
   theme: Theme;
@@ -204,6 +208,9 @@ interface StoreState {
   showDetection: boolean;
   /** Replace the freehand strokes with the clean detected geometry. */
   cleanupView: boolean;
+  /** Draw the AI Format result over faded strokes. Exclusive with
+   *  `cleanupView`; has no effect while the result is not current. */
+  aiLayoutView: boolean;
 
   // History for undo/redo
   history: CanvasSnapshot[];
@@ -220,6 +227,7 @@ interface StoreState {
   setShowGrid: (show: boolean) => void;
   setShowDetection: (show: boolean) => void;
   setCleanupView: (show: boolean) => void;
+  setAiLayoutView: (show: boolean) => void;
   setFontSize: (size: number) => void;
 
   // Stroke actions
@@ -272,6 +280,7 @@ interface StoreState {
    *  made while it was in flight mark the result stale instead of current. */
   setAiFormat: (aiFormat: AiFormat | null) => void;
   setUseAiFormat: (use: boolean) => void;
+  setReadHandwriting: (read: boolean) => void;
 }
 
 const generateId = () => Math.random().toString(36).substring(2, 15);
@@ -304,10 +313,12 @@ export const useStore = create<StoreState>()(
       isAnalysisStale: true,
       aiFormat: null,
       useAiFormat: true,
+      readHandwriting: false,
       theme: 'light',
       showGrid: true,
       showDetection: false,
       cleanupView: false,
+      aiLayoutView: false,
       history: [{ strokes: restored.strokes, textAnnotations: restored.textAnnotations }],
       historyIndex: 0,
 
@@ -329,7 +340,11 @@ export const useStore = create<StoreState>()(
         // Hiding the overlay must take the correction panel with it — the panel
         // is anchored to a box that is no longer on screen.
         set(show ? { showDetection: true } : { showDetection: false, selectedShapeId: null }),
-      setCleanupView: show => set({ cleanupView: show }),
+      // The two replacement views are exclusive: each redraws the whole diagram.
+      setCleanupView: show =>
+        set(show ? { cleanupView: true, aiLayoutView: false } : { cleanupView: false }),
+      setAiLayoutView: show =>
+        set(show ? { aiLayoutView: true, cleanupView: false } : { aiLayoutView: false }),
       setFontSize: size => set({ fontSize: size }),
 
       // Stroke actions
@@ -659,6 +674,7 @@ export const useStore = create<StoreState>()(
       setAnalysisStale: stale => set({ isAnalysisStale: stale }),
       setAiFormat: aiFormat => set({ aiFormat }),
       setUseAiFormat: use => set({ useAiFormat: use }),
+      setReadHandwriting: read => set({ readHandwriting: read }),
     }),
     {
       name: 'rustwhiteboard-storage',
@@ -670,6 +686,9 @@ export const useStore = create<StoreState>()(
         penColor: state.penColor,
         penWidth: state.penWidth,
         showGrid: state.showGrid,
+        // readHandwriting is deliberately not persisted: it needs the OpenAI
+        // key, which lives in memory only, so after a restart it would just
+        // fail on every Analyze.
       }),
     }
   )
