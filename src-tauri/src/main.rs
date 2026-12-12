@@ -255,10 +255,9 @@ async fn enhance_with_llm(
         let guard = state.detected_shapes.lock().map_err(|e| e.to_string())?;
         guard.clone()
     };
-    let text_regions = {
-        let guard = state.ocr_text.lock().map_err(|e| e.to_string())?;
-        guard.clone()
-    };
+    // OCR text plus typed text, as the export sees it — otherwise labels typed
+    // with the text tool never reach the model.
+    let text_regions = merged_text_regions(&state)?;
     let config = {
         let guard = state.llm_config.lock().map_err(|e| e.to_string())?;
         guard.clone()
@@ -373,23 +372,13 @@ async fn generate_drawio(
     state: State<'_, AppState>,
     options: ExportOptions,
 ) -> Result<String, String> {
+    let text_regions = merged_text_regions(&state)?;
     let shapes = state.detected_shapes.lock().map_err(|e| e.to_string())?;
-    let ocr_regions = state.ocr_text.lock().map_err(|e| e.to_string())?;
-    let annotations = state.text_annotations.lock().map_err(|e| e.to_string())?;
-
-    // Typed text goes last so it wins the label slot when it overlaps an OCR
-    // region for the same shape.
-    let text_regions: Vec<ocr::TextRegion> = ocr_regions
-        .iter()
-        .cloned()
-        .chain(annotations.iter().map(TextAnnotation::to_text_region))
-        .collect();
 
     println!(
-        "[DRAWIO] generate_drawio: {} shapes, {} ocr regions, {} annotations",
+        "[DRAWIO] generate_drawio: {} shapes, {} text regions",
         shapes.len(),
-        ocr_regions.len(),
-        annotations.len()
+        text_regions.len()
     );
     for shape in shapes.iter() {
         println!("[DRAWIO]   Shape: {:?} at ({}, {}) {}x{}", 
@@ -405,6 +394,21 @@ async fn generate_drawio(
     result
 }
 
+/// OCR regions followed by the typed annotations.
+///
+/// Typed text goes last so it wins the label slot when it overlaps an OCR
+/// region for the same shape. Every consumer of "the diagram's text" — both
+/// export paths and the LLM context — reads it through here.
+fn merged_text_regions(state: &AppState) -> Result<Vec<ocr::TextRegion>, String> {
+    let ocr_regions = state.ocr_text.lock().map_err(|e| e.to_string())?;
+    let annotations = state.text_annotations.lock().map_err(|e| e.to_string())?;
+    Ok(ocr_regions
+        .iter()
+        .cloned()
+        .chain(annotations.iter().map(TextAnnotation::to_text_region))
+        .collect())
+}
+
 /// Export the diagram to a .drawio file
 #[tauri::command]
 async fn export_drawio_file(
@@ -415,14 +419,55 @@ async fn export_drawio_file(
     println!("[EXPORT] export_drawio_file called with path: {}", path);
 
     let xml = generate_drawio(state, options).await?;
-    println!("[EXPORT] Generated {} bytes of XML", xml.len());
-    println!("[EXPORT] XML preview:\n{}", &xml[..xml.len().min(500)]);
+    write_drawio(&path, &xml)
+}
 
-    std::fs::write(&path, &xml)
-        .map_err(|e| {
-            println!("[EXPORT] ❌ Failed to write file: {}", e);
-            format!("Failed to write file: {}", e)
-        })?;
+/// Generate draw.io XML from an AI Format result.
+///
+/// The structure is passed in rather than kept in `AppState`: the frontend
+/// owns it and knows when it stopped describing the canvas. Text comes from
+/// the state as usual, for the notes the structure did not place.
+#[tauri::command]
+async fn generate_drawio_from_structure(
+    state: State<'_, AppState>,
+    structure: drawio::DiagramStructure,
+    options: ExportOptions,
+) -> Result<String, String> {
+    let text_regions = merged_text_regions(&state)?;
+    println!(
+        "[DRAWIO] generate_drawio_from_structure: {} nodes, {} edges, {} text regions ({})",
+        structure.nodes.len(),
+        structure.edges.len(),
+        text_regions.len(),
+        structure.metadata.generator.as_deref().unwrap_or("unknown")
+    );
+    drawio::generate_xml_from_structure(&structure, &text_regions, &options)
+}
+
+/// Export an AI Format result to a .drawio file.
+#[tauri::command]
+async fn export_drawio_structure_file(
+    state: State<'_, AppState>,
+    path: String,
+    structure: drawio::DiagramStructure,
+    options: ExportOptions,
+) -> Result<(), String> {
+    println!("[EXPORT] export_drawio_structure_file called with path: {}", path);
+
+    let xml = generate_drawio_from_structure(state, structure, options).await?;
+    write_drawio(&path, &xml)
+}
+
+fn write_drawio(path: &str, xml: &str) -> Result<(), String> {
+    println!("[EXPORT] Generated {} bytes of XML", xml.len());
+    // Cut on a char boundary: labels are often non-ASCII (e.g. Japanese).
+    let preview_end = xml.char_indices().nth(500).map_or(xml.len(), |(i, _)| i);
+    println!("[EXPORT] XML preview:\n{}", &xml[..preview_end]);
+
+    std::fs::write(path, xml).map_err(|e| {
+        println!("[EXPORT] ❌ Failed to write file: {}", e);
+        format!("Failed to write file: {}", e)
+    })?;
 
     println!("[EXPORT] ✅ Successfully wrote file to {}", path);
     Ok(())
@@ -615,6 +660,8 @@ fn main() {
             delete_shape,
             generate_drawio,
             export_drawio_file,
+            generate_drawio_from_structure,
+            export_drawio_structure_file,
             export_png_file,
             export_svg_file,
             import_drawio_file,

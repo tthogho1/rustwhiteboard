@@ -69,6 +69,7 @@ pub async fn enhance_diagram(
         LlmBackend::Builtin => {
             // Use built-in rule-based enhancement
             enhance_with_rules(shapes, text_regions, &context)
+                .map(|s| with_generator(s, "builtin"))
         }
         LlmBackend::Local => {
             // Use local GGUF model
@@ -98,7 +99,7 @@ pub async fn enhance_diagram(
         }
         LlmBackend::Disabled => {
             // Return basic structure without enhancement
-            Ok(create_basic_structure(shapes, text_regions))
+            Ok(with_generator(create_basic_structure(shapes, text_regions), "disabled"))
         }
     }
 }
@@ -185,6 +186,9 @@ fn enhance_with_rules(
                     target: target.unwrap_or_default(),
                     label: None,
                     style: get_edge_style(&shape.shape_type),
+                    // Keeps a connector that touches no node drawable.
+                    source_point: Some(*start),
+                    target_point: Some(*end),
                 });
             }
         }
@@ -217,6 +221,7 @@ async fn enhance_with_local_llm(
     // 4. Parse the LLM output into DiagramStructure
     
     enhance_with_rules(shapes, text_regions, context)
+        .map(|s| with_generator(s, "rules-fallback"))
 }
 
 /// Enhance diagram using Ollama API
@@ -265,7 +270,12 @@ async fn enhance_with_ollama(
 
     // Try to parse as JSON, fall back to rules if parsing fails
     parse_llm_output(content, shapes, text_regions)
-        .or_else(|_| enhance_with_rules(shapes, text_regions, context))
+        .map(|s| with_generator(s, "ollama"))
+        .or_else(|e| {
+            log::warn!("Failed to parse Ollama output: {}. Falling back to rules.", e);
+            enhance_with_rules(shapes, text_regions, context)
+                .map(|s| with_generator(s, "rules-fallback"))
+        })
 }
 
 /// Enhance diagram using OpenAI API (GPT-4, etc.)
@@ -337,13 +347,19 @@ async fn enhance_with_openai(
     // Try to parse the JSON response into DiagramStructure;
     // fall back to rule-based if parsing fails
     parse_llm_output(content, shapes, text_regions)
+        .map(|s| with_generator(s, "openai"))
         .or_else(|e| {
             log::warn!("Failed to parse OpenAI output: {}. Falling back to rules.", e);
             enhance_with_rules(shapes, text_regions, context)
+                .map(|s| with_generator(s, "rules-fallback"))
         })
 }
 
-/// System prompt for diagram enhancement
+/// System prompt for diagram enhancement.
+///
+/// The JSON shape spelled out here is exactly `drawio::DiagramStructure`, which
+/// the answer is deserialized into and then written to the .drawio file — so
+/// keep the two in step.
 const SYSTEM_PROMPT: &str = r#"You are an expert at converting hand-drawn diagrams into structured formats.
 Given the detected shapes and text, create a clean, organized diagram structure.
 
@@ -354,28 +370,103 @@ Rules:
 4. Arrows indicate flow direction
 5. Group related elements
 6. Maintain logical flow (typically top-to-bottom or left-to-right)
+7. Keep the canvas coordinate system you were given (pixels, origin top-left);
+   you may move nodes to align them, but keep them near where they were drawn.
 
-Output format: JSON with nodes (id, label, type, x, y, width, height) and edges (source, target, label)."#;
+Respond with ONE JSON object and nothing else, in exactly this shape:
+{
+  "diagram_type": "flowchart",
+  "nodes": [
+    {"id": "n1", "label": "Start", "shape_type": "terminator",
+     "x": 100, "y": 40, "width": 120, "height": 60}
+  ],
+  "edges": [
+    {"id": "e1", "source": "n1", "target": "n2", "label": null}
+  ]
+}
+shape_type is one of: process, decision, terminator, data, rectangle, diamond, ellipse, circle, triangle.
+Every edge's source and target must be the id of a node in "nodes"."#;
 
-/// Parse LLM output into diagram structure
+/// Parse LLM output into diagram structure.
+///
+/// Accepts the JSON anywhere in the reply (models like to wrap it in prose or
+/// a code fence), then repairs what can be repaired: missing or duplicate ids,
+/// undersized nodes, edges pointing at nodes that do not exist. An answer with
+/// no usable nodes for a canvas that has shapes is an error, so the caller
+/// falls back to the rules instead of exporting an empty diagram.
 fn parse_llm_output(
     content: &str,
     shapes: &[DetectedShape],
-    text_regions: &[TextRegion],
+    _text_regions: &[TextRegion],
 ) -> Result<DiagramStructure, String> {
-    // Try to find JSON in the response
     let json_start = content.find('{');
     let json_end = content.rfind('}');
-    
-    if let (Some(start), Some(end)) = (json_start, json_end) {
-        let json_str = &content[start..=end];
-        if let Ok(parsed) = serde_json::from_str::<DiagramStructure>(json_str) {
-            return Ok(parsed);
+
+    let (start, end) = match (json_start, json_end) {
+        (Some(start), Some(end)) if start < end => (start, end),
+        _ => return Err("No JSON object in LLM output".to_string()),
+    };
+
+    let mut structure = serde_json::from_str::<DiagramStructure>(&content[start..=end])
+        .map_err(|e| format!("LLM output is not a diagram structure: {}", e))?;
+
+    sanitize_structure(&mut structure);
+
+    if structure.nodes.is_empty() && shapes.iter().any(|s| is_container_shape(&s.shape_type)) {
+        return Err("LLM output has no nodes".to_string());
+    }
+
+    Ok(structure)
+}
+
+/// Make a model-supplied structure safe to export.
+fn sanitize_structure(structure: &mut DiagramStructure) {
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    for (i, node) in structure.nodes.iter_mut().enumerate() {
+        if node.id.trim().is_empty() || !seen.insert(node.id.clone()) {
+            node.id = format!("node-{}", i + 1);
+            seen.insert(node.id.clone());
+        }
+        if !node.x.is_finite() {
+            node.x = 0.0;
+        }
+        if !node.y.is_finite() {
+            node.y = 0.0;
+        }
+        if !node.width.is_finite() || node.width < 80.0 {
+            node.width = 80.0;
+        }
+        if !node.height.is_finite() || node.height < 40.0 {
+            node.height = 40.0;
         }
     }
-    
-    // Fall back to rule-based if parsing fails
-    Err("Failed to parse LLM output as JSON".to_string())
+
+    // Model edges carry no geometry, so one whose ends name no node cannot be
+    // placed at all.
+    let node_ids: HashSet<String> = structure.nodes.iter().map(|n| n.id.clone()).collect();
+    structure
+        .edges
+        .retain(|e| node_ids.contains(&e.source) && node_ids.contains(&e.target));
+
+    let mut seen = HashSet::new();
+    for (i, edge) in structure.edges.iter_mut().enumerate() {
+        if edge.id.trim().is_empty() || !seen.insert(edge.id.clone()) {
+            edge.id = format!("edge-{}", i + 1);
+            seen.insert(edge.id.clone());
+        }
+    }
+
+    if structure.diagram_type.trim().is_empty() {
+        structure.diagram_type = "generic".to_string();
+    }
+}
+
+/// Record which backend produced a structure.
+fn with_generator(mut structure: DiagramStructure, generator: &str) -> DiagramStructure {
+    structure.metadata.generator = Some(generator.to_string());
+    structure
 }
 
 /// Create basic structure without enhancement
@@ -610,6 +701,48 @@ mod tests {
         assert!(is_container_shape(&ShapeType::Rectangle));
         assert!(is_container_shape(&ShapeType::Circle));
         assert!(!is_container_shape(&ShapeType::Arrow));
+    }
+
+    #[test]
+    fn test_parse_accepts_type_alias_and_missing_fields() {
+        let reply = r#"Here you go:
+```json
+{"nodes": [
+   {"id": "a", "label": "Start", "type": "terminator", "x": 10, "y": 10, "width": 20, "height": 20},
+   {"id": "b", "label": "Work", "type": "process", "x": 10, "y": 120}
+ ],
+ "edges": [{"from": "a", "to": "b"}, {"source": "a", "target": "missing"}]}
+```"#;
+        let s = parse_llm_output(reply, &[], &[]).unwrap();
+
+        assert_eq!(s.nodes.len(), 2);
+        assert_eq!(s.nodes[0].shape_type, "terminator");
+        // Undersized and missing sizes are clamped to the export minimum.
+        assert_eq!(s.nodes[0].width, 80.0);
+        assert_eq!(s.nodes[1].height, 40.0);
+        // The edge to a node that does not exist is dropped; the other gets an id.
+        assert_eq!(s.edges.len(), 1);
+        assert_eq!(s.edges[0].source, "a");
+        assert!(!s.edges[0].id.is_empty());
+        assert_eq!(s.diagram_type, "generic");
+    }
+
+    #[test]
+    fn test_parse_rejects_non_json() {
+        assert!(parse_llm_output("Sorry, I can't help with that.", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn test_duplicate_node_ids_are_made_unique() {
+        let reply = r#"{"nodes": [{"id": "x", "label": "A"}, {"id": "x", "label": "B"}]}"#;
+        let s = parse_llm_output(reply, &[], &[]).unwrap();
+        assert_ne!(s.nodes[0].id, s.nodes[1].id);
+    }
+
+    #[tokio::test]
+    async fn test_builtin_backend_is_tagged() {
+        let s = enhance_diagram(&[], &[], "", &LlmConfig::default()).await.unwrap();
+        assert_eq!(s.metadata.generator.as_deref(), Some("builtin"));
     }
 
     #[test]

@@ -7,6 +7,7 @@ import type {
   TextAnnotation,
   DetectedShape,
   ShapeType,
+  DiagramStructure,
 } from '../store';
 
 /** Mirrors the Rust `import::CanvasData` struct. */
@@ -109,7 +110,7 @@ export const api = {
   },
 
   // LLM
-  async enhanceWithLlm(prompt?: string): Promise<unknown> {
+  async enhanceWithLlm(prompt?: string): Promise<DiagramStructure> {
     return safeInvoke('enhance_with_llm', { prompt });
   },
 
@@ -124,6 +125,22 @@ export const api = {
 
   async exportDrawioFile(path: string, options: ExportOptions): Promise<void> {
     return safeInvoke('export_drawio_file', { path, options });
+  },
+
+  /** draw.io XML from an AI Format result instead of the detected shapes. */
+  async generateDrawioFromStructure(
+    structure: DiagramStructure,
+    options: ExportOptions
+  ): Promise<string> {
+    return safeInvoke('generate_drawio_from_structure', { structure, options });
+  },
+
+  async exportDrawioStructureFile(
+    path: string,
+    structure: DiagramStructure,
+    options: ExportOptions
+  ): Promise<void> {
+    return safeInvoke('export_drawio_structure_file', { path, structure, options });
   },
 
   /** `imageData` is a `canvas.toDataURL('image/png')` string. */

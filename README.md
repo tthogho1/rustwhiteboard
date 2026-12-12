@@ -86,7 +86,10 @@ cargo test  --manifest-path src-tauri/Cargo.toml --features openai
    - Select **OpenAI** → paste your API key → choose a model → click **✅ Apply**.
    - Or select **Ollama** → enter model name (e.g. `llama2`) → **✅ Apply**.
    - Or leave on **Built-in (Rules)** for zero-config rule-based enhancement.
-5. Click **🤖 Format** to enhance the diagram with AI.
+5. Click **🤖 Format** to enhance the diagram with AI. Afterwards an **Export AI version** checkbox appears
+   next to the button; while it is ticked, **Export .drawio** (and the preview's XML tab) writes the
+   AI-formatted layout instead of the detected shapes. Editing the canvas makes the AI result out of
+   date — the export then falls back to the detected shapes and tells you to run Format again.
 6. Click **👁️ Preview** to see the result.
 7. Click **📥 .drawio** to export for editing in diagrams.net.
 

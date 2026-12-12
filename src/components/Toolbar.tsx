@@ -1,6 +1,5 @@
 import { useCallback, useState, useRef } from 'react';
-import { useStore, Tool } from '../store';
-import { invoke } from '@tauri-apps/api/core';
+import { useStore, Tool, currentAiStructure } from '../store';
 import { api } from '../lib/api';
 import { ensureAnalyzed } from '../lib/pipeline';
 import {
@@ -53,7 +52,11 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     historyIndex,
     isProcessing,
     setProcessing,
+    setAiFormat,
+    useAiFormat,
+    setUseAiFormat,
   } = useStore();
+  const aiStructure = useStore(currentAiStructure);
 
   const [llmPrompt, setLlmPrompt] = useState(
     'Convert this hand-drawn flowchart to a clean UML diagram'
@@ -157,17 +160,29 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     setProcessing(true);
     try {
       // The backend enhances the *detected* shapes, so detection has to have run.
-      await ensureAnalyzed();
+      const processingResult = await ensureAnalyzed();
+      if (!processingResult) throw new Error('Analysis produced no result');
+      // Capture what the request is based on *before* awaiting it: an edit made
+      // while the model is thinking must leave the result stale, not current.
+      const basis = { processingResult, textAnnotations: useStore.getState().textAnnotations };
 
-      const structure = await invoke<{ nodes?: unknown[]; edges?: unknown[] }>(
-        'enhance_with_llm',
-        { prompt: llmPrompt }
-      );
+      const structure = await api.enhanceWithLlm(llmPrompt);
       console.log('LLM Enhancement result:', structure);
+      setAiFormat({ structure, basis });
+
+      const generator = structure.metadata?.generator;
+      const fallbackNote =
+        generator === 'rules-fallback'
+          ? '\n\nThe model\'s answer could not be used, so this is the built-in ' +
+            'rule-based layout (details in the terminal log).'
+          : '';
       alert(
-        `AI formatting done: ${structure.nodes?.length ?? 0} nodes, ` +
-          `${structure.edges?.length ?? 0} edges (see the console).\n` +
-          'Note: the .drawio export still uses the detected shapes.'
+        `AI formatting done${generator ? ` (${generator})` : ''}: ` +
+          `${structure.nodes.length} nodes, ${structure.edges.length} edges.\n` +
+          (useStore.getState().useAiFormat
+            ? 'Export .drawio now writes this version (untick "Export AI version" to use the detected shapes).'
+            : 'Tick "Export AI version" to write this version on export.') +
+          fallbackNote
       );
       onTogglePreview();
     } catch (error) {
@@ -176,7 +191,7 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     } finally {
       setProcessing(false);
     }
-  }, [strokes, llmPrompt, llmBackend, llmApiKey, llmModelName, llmConfigured, setProcessing, onTogglePreview]);
+  }, [strokes, llmPrompt, llmBackend, llmApiKey, llmModelName, llmConfigured, setProcessing, setAiFormat, onTogglePreview]);
 
   const handleApplyStyleToSelection = useCallback(() => {
     restyleSelected({ color: penColor, width: penWidth });
@@ -402,6 +417,20 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
           >
             🤖 Format
           </button>
+          {aiStructure && (
+            <label
+              className="ai-export-toggle"
+              title="Write the AI Format result instead of the detected shapes when exporting .drawio"
+              style={{ display: 'flex', alignItems: 'center', gap: '2px', fontSize: '12px' }}
+            >
+              <input
+                type="checkbox"
+                checked={useAiFormat}
+                onChange={e => setUseAiFormat(e.target.checked)}
+              />
+              Export AI version
+            </label>
+          )}
           <button
             ref={settingsBtnRef}
             className={`toolbar-btn ${showLlmSettings ? 'active' : ''}`}

@@ -1,8 +1,7 @@
 import { SHAPE_TYPES, useStore, type ShapeType } from '../store';
 import { useCallback, useState } from 'react';
 import { api } from '../lib/api';
-import { ensureAnalyzed } from '../lib/pipeline';
-import { exportDrawio } from '../lib/actions';
+import { exportDrawio, generateDrawioXml, type DrawioSource } from '../lib/actions';
 import { measureText } from '../lib/text';
 
 interface PreviewProps {
@@ -12,7 +11,6 @@ interface PreviewProps {
 export function Preview({ onClose }: PreviewProps) {
   const {
     processingResult,
-    theme,
     setProcessingResult,
     textAnnotations,
     updateTextAnnotation,
@@ -21,6 +19,7 @@ export function Preview({ onClose }: PreviewProps) {
   } = useStore();
   const [activeTab, setActiveTab] = useState<'shapes' | 'text' | 'notes' | 'xml'>('shapes');
   const [xmlPreview, setXmlPreview] = useState<string>('');
+  const [xmlSource, setXmlSource] = useState<DrawioSource | null>(null);
   const [editedLabels, setEditedLabels] = useState<Record<string, string>>({});
 
   /**
@@ -88,22 +87,18 @@ export function Preview({ onClose }: PreviewProps) {
   const handleGenerateXml = useCallback(async () => {
     try {
       await commitLabels();
-      await ensureAnalyzed();
 
-      const xml = await api.generateDrawio({
-        filename: 'preview',
-        include_grid: true,
-        page_width: 1920,
-        page_height: 1080,
-        theme,
-      });
+      // Same choice as the export (AI result or detected shapes), so the
+      // preview shows the file that would actually be written.
+      const { xml, source } = await generateDrawioXml('preview');
       setXmlPreview(xml);
+      setXmlSource(source);
       setActiveTab('xml');
     } catch (error) {
       console.error('XML generation failed:', error);
       alert(`Failed to generate XML: ${error}`);
     }
-  }, [theme, commitLabels]);
+  }, [commitLabels]);
 
   const handleExport = useCallback(async () => {
     try {
@@ -306,7 +301,19 @@ export function Preview({ onClose }: PreviewProps) {
         {activeTab === 'xml' && (
           <div className="xml-preview">
             {xmlPreview ? (
-              <pre className="xml-content">{xmlPreview}</pre>
+              <>
+                {xmlSource && (
+                  <p className="xml-source">
+                    {xmlSource.kind === 'ai'
+                      ? `Source: AI Format (${xmlSource.structure.metadata?.generator ?? 'unknown'}) — ` +
+                        `${xmlSource.structure.nodes.length} nodes, ${xmlSource.structure.edges.length} edges`
+                      : xmlSource.aiWasStale
+                        ? 'Source: detected shapes (the AI Format result is out of date)'
+                        : 'Source: detected shapes'}
+                  </p>
+                )}
+                <pre className="xml-content">{xmlPreview}</pre>
+              </>
             ) : (
               <div className="xml-empty">
                 <p>Click "Generate XML" to preview the draw.io format</p>

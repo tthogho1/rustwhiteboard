@@ -100,6 +100,56 @@ export interface ProcessingResult {
   confidence: number;
 }
 
+/** Mirrors `drawio::DiagramNode`. */
+export interface DiagramNode {
+  id: string;
+  label: string;
+  shape_type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  style: string;
+}
+
+/** Mirrors `drawio::DiagramEdge`. */
+export interface DiagramEdge {
+  id: string;
+  source: string;
+  target: string;
+  label?: string | null;
+  style: string;
+  source_point?: [number, number] | null;
+  target_point?: [number, number] | null;
+}
+
+/** Mirrors `drawio::DiagramStructure` — what AI Format returns. */
+export interface DiagramStructure {
+  diagram_type: string;
+  nodes: DiagramNode[];
+  edges: DiagramEdge[];
+  metadata: {
+    title?: string | null;
+    author?: string | null;
+    created_at?: string | null;
+    version?: string | null;
+    /** Backend that produced it; `rules-fallback` when a model answer was unusable. */
+    generator?: string | null;
+  };
+}
+
+/**
+ * An AI Format result plus what it was computed from. It describes the canvas
+ * only while both are still the live objects — see `currentAiStructure`.
+ */
+export interface AiFormat {
+  structure: DiagramStructure;
+  basis: {
+    processingResult: ProcessingResult;
+    textAnnotations: TextAnnotation[];
+  };
+}
+
 export type Tool = 'pen' | 'eraser' | 'text' | 'select' | 'pan';
 export type Theme = 'light' | 'dark';
 
@@ -142,6 +192,10 @@ interface StoreState {
   /** True when the strokes changed after the last analysis, so the detected
    *  shapes / text held by the backend no longer describe the canvas. */
   isAnalysisStale: boolean;
+  /** Last AI Format result. May be out of date; read it via `currentAiStructure`. */
+  aiFormat: AiFormat | null;
+  /** Export the AI Format result instead of the detected shapes when it is current. */
+  useAiFormat: boolean;
 
   // UI state
   theme: Theme;
@@ -214,6 +268,10 @@ interface StoreState {
   setProcessing: (processing: boolean) => void;
   setProcessingResult: (result: ProcessingResult | null) => void;
   setAnalysisStale: (stale: boolean) => void;
+  /** Store an AI Format result. Capture `basis` *before* the request, so edits
+   *  made while it was in flight mark the result stale instead of current. */
+  setAiFormat: (aiFormat: AiFormat | null) => void;
+  setUseAiFormat: (use: boolean) => void;
 }
 
 const generateId = () => Math.random().toString(36).substring(2, 15);
@@ -244,6 +302,8 @@ export const useStore = create<StoreState>()(
       isProcessing: false,
       processingResult: null,
       isAnalysisStale: true,
+      aiFormat: null,
+      useAiFormat: true,
       theme: 'light',
       showGrid: true,
       showDetection: false,
@@ -355,6 +415,7 @@ export const useStore = create<StoreState>()(
           selectedIds: [],
           selectedShapeId: null,
           processingResult: null,
+          aiFormat: null,
           isAnalysisStale: true,
         });
         get().saveHistory();
@@ -379,6 +440,7 @@ export const useStore = create<StoreState>()(
           selectedIds: [],
           selectedShapeId: null,
           processingResult: null,
+          aiFormat: null,
           isAnalysisStale: true,
         });
         get().saveHistory();
@@ -595,6 +657,8 @@ export const useStore = create<StoreState>()(
               : null,
         })),
       setAnalysisStale: stale => set({ isAnalysisStale: stale }),
+      setAiFormat: aiFormat => set({ aiFormat }),
+      setUseAiFormat: use => set({ useAiFormat: use }),
     }),
     {
       name: 'rustwhiteboard-storage',
@@ -610,6 +674,23 @@ export const useStore = create<StoreState>()(
     }
   )
 );
+
+/**
+ * The AI Format result, if it still describes the canvas; otherwise null.
+ *
+ * Validity is identity, not a flag to keep in step: every path that changes
+ * what the structure was built from already replaces one of these objects —
+ * a re-analysis or a shape / label correction swaps `processingResult`, a text
+ * edit swaps `textAnnotations`, and a stroke edit sets `isAnalysisStale`. So
+ * nothing has to remember to clear `aiFormat`. Usable as a zustand selector.
+ */
+export function currentAiStructure(state: StoreState): DiagramStructure | null {
+  const { aiFormat } = state;
+  if (!aiFormat || state.isAnalysisStale) return null;
+  if (aiFormat.basis.processingResult !== state.processingResult) return null;
+  if (aiFormat.basis.textAnnotations !== state.textAnnotations) return null;
+  return aiFormat.structure;
+}
 
 type SetState = (
   updater: (state: StoreState) => Partial<StoreState>
