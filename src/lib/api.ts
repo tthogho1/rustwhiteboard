@@ -7,6 +7,7 @@ import type {
   TextAnnotation,
   DetectedShape,
   ShapeType,
+  DiagramStructure,
 } from '../store';
 
 /** Mirrors the Rust `import::CanvasData` struct. */
@@ -18,6 +19,15 @@ export interface CanvasData {
 /** Mirrors the Rust `Backup` struct. v1 files load with an empty text list. */
 export interface Backup extends CanvasData {
   version: number;
+}
+
+/** Mirrors the Rust `ImageFrame`: where an off-screen render sits in canvas space. */
+export interface ImageFrame {
+  origin_x: number;
+  origin_y: number;
+  scale: number;
+  width: number;
+  height: number;
 }
 
 export interface ExportOptions {
@@ -108,8 +118,16 @@ export const api = {
     return safeInvoke('delete_shape', { shapeId });
   },
 
+  /**
+   * Read the handwriting in an off-screen render of the strokes with a vision
+   * model. Replaces the backend's OCR text and returns it in canvas space.
+   */
+  async recognizeHandwriting(imageData: string, frame: ImageFrame): Promise<TextRegion[]> {
+    return safeInvoke('recognize_handwriting', { imageData, frame });
+  },
+
   // LLM
-  async enhanceWithLlm(prompt?: string): Promise<unknown> {
+  async enhanceWithLlm(prompt?: string): Promise<DiagramStructure> {
     return safeInvoke('enhance_with_llm', { prompt });
   },
 
@@ -124,6 +142,22 @@ export const api = {
 
   async exportDrawioFile(path: string, options: ExportOptions): Promise<void> {
     return safeInvoke('export_drawio_file', { path, options });
+  },
+
+  /** draw.io XML from an AI Format result instead of the detected shapes. */
+  async generateDrawioFromStructure(
+    structure: DiagramStructure,
+    options: ExportOptions
+  ): Promise<string> {
+    return safeInvoke('generate_drawio_from_structure', { structure, options });
+  },
+
+  async exportDrawioStructureFile(
+    path: string,
+    structure: DiagramStructure,
+    options: ExportOptions
+  ): Promise<void> {
+    return safeInvoke('export_drawio_structure_file', { path, structure, options });
   },
 
   /** `imageData` is a `canvas.toDataURL('image/png')` string. */

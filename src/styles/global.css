@@ -426,6 +426,12 @@ body {
   height: 100%;
 }
 
+.xml-source {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0 0 8px;
+}
+
 .xml-content {
   font-family: 'Fira Code', 'Consolas', monospace;
   font-size: 11px;

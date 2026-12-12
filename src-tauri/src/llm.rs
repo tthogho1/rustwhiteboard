@@ -69,6 +69,7 @@ pub async fn enhance_diagram(
         LlmBackend::Builtin => {
             // Use built-in rule-based enhancement
             enhance_with_rules(shapes, text_regions, &context)
+                .map(|s| with_generator(s, "builtin"))
         }
         LlmBackend::Local => {
             // Use local GGUF model
@@ -98,7 +99,7 @@ pub async fn enhance_diagram(
         }
         LlmBackend::Disabled => {
             // Return basic structure without enhancement
-            Ok(create_basic_structure(shapes, text_regions))
+            Ok(with_generator(create_basic_structure(shapes, text_regions), "disabled"))
         }
     }
 }
@@ -185,6 +186,9 @@ fn enhance_with_rules(
                     target: target.unwrap_or_default(),
                     label: None,
                     style: get_edge_style(&shape.shape_type),
+                    // Keeps a connector that touches no node drawable.
+                    source_point: Some(*start),
+                    target_point: Some(*end),
                 });
             }
         }
@@ -217,6 +221,7 @@ async fn enhance_with_local_llm(
     // 4. Parse the LLM output into DiagramStructure
     
     enhance_with_rules(shapes, text_regions, context)
+        .map(|s| with_generator(s, "rules-fallback"))
 }
 
 /// Enhance diagram using Ollama API
@@ -265,7 +270,12 @@ async fn enhance_with_ollama(
 
     // Try to parse as JSON, fall back to rules if parsing fails
     parse_llm_output(content, shapes, text_regions)
-        .or_else(|_| enhance_with_rules(shapes, text_regions, context))
+        .map(|s| with_generator(s, "ollama"))
+        .or_else(|e| {
+            log::warn!("Failed to parse Ollama output: {}. Falling back to rules.", e);
+            enhance_with_rules(shapes, text_regions, context)
+                .map(|s| with_generator(s, "rules-fallback"))
+        })
 }
 
 /// Enhance diagram using OpenAI API (GPT-4, etc.)
@@ -277,42 +287,65 @@ async fn enhance_with_openai(
     context: &str,
     config: &LlmConfig,
 ) -> Result<DiagramStructure, String> {
-    let api_key = config.api_key.as_ref()
-        .ok_or("OpenAI API key not configured. Set api_key in LlmConfig.")?;
-
-    let model = if config.model_name.is_empty() {
-        "gpt-4o"
-    } else {
-        &config.model_name
-    };
-
+    let (api_key, model) = openai_credentials(config)?;
     log::info!("Calling OpenAI API with model: {}", model);
 
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT
+            },
+            {
+                "role": "user",
+                "content": format!(
+                    "Diagram context:\n{}\n\nUser request: {}",
+                    context,
+                    if prompt.is_empty() { "Enhance this diagram" } else { prompt }
+                )
+            }
+        ],
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "response_format": { "type": "json_object" }
+    });
+    let content = openai_chat(api_key, &body).await?;
+    let content = content.as_str();
+    log::info!("OpenAI response received ({} chars)", content.len());
+
+    // Try to parse the JSON response into DiagramStructure;
+    // fall back to rule-based if parsing fails
+    parse_llm_output(content, shapes, text_regions)
+        .map(|s| with_generator(s, "openai"))
+        .or_else(|e| {
+            log::warn!("Failed to parse OpenAI output: {}. Falling back to rules.", e);
+            enhance_with_rules(shapes, text_regions, context)
+                .map(|s| with_generator(s, "rules-fallback"))
+        })
+}
+
+/// The API key and model to use for an OpenAI call.
+#[cfg(feature = "openai")]
+fn openai_credentials(config: &LlmConfig) -> Result<(&str, &str), String> {
+    let api_key = config
+        .api_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or("OpenAI API key not configured. Open ⚙️, enter the key and click Apply.")?;
+    let model = if config.model_name.is_empty() { "gpt-4o" } else { &config.model_name };
+    Ok((api_key, model))
+}
+
+/// POST a chat-completions request and return the first choice's text.
+#[cfg(feature = "openai")]
+async fn openai_chat(api_key: &str, body: &serde_json::Value) -> Result<String, String> {
     let client = reqwest::Client::new();
     let response = client
         .post("https://api.openai.com/v1/chat/completions")
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
-                {
-                    "role": "user",
-                    "content": format!(
-                        "Diagram context:\n{}\n\nUser request: {}",
-                        context,
-                        if prompt.is_empty() { "Enhance this diagram" } else { prompt }
-                    )
-                }
-            ],
-            "temperature": config.temperature,
-            "max_tokens": config.max_tokens,
-            "response_format": { "type": "json_object" }
-        }))
+        .json(body)
         .send()
         .await
         .map_err(|e| format!("OpenAI request failed: {}", e))?;
@@ -328,22 +361,156 @@ async fn enhance_with_openai(
         .await
         .map_err(|e| format!("Failed to parse OpenAI response: {}", e))?;
 
-    let content = result["choices"][0]["message"]["content"]
+    result["choices"][0]["message"]["content"]
         .as_str()
-        .ok_or("No response content from OpenAI")?;
-
-    log::info!("OpenAI response received ({} chars)", content.len());
-
-    // Try to parse the JSON response into DiagramStructure;
-    // fall back to rule-based if parsing fails
-    parse_llm_output(content, shapes, text_regions)
-        .or_else(|e| {
-            log::warn!("Failed to parse OpenAI output: {}. Falling back to rules.", e);
-            enhance_with_rules(shapes, text_regions, context)
-        })
+        .map(str::to_string)
+        .ok_or_else(|| "No response content from OpenAI".to_string())
 }
 
-/// System prompt for diagram enhancement
+// ---------------------------------------------------------------------------
+// Handwriting recognition (vision)
+// ---------------------------------------------------------------------------
+
+/// A piece of text a vision model read off the image, in that image's pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecognizedText {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+const VISION_PROMPT: &str = r#"You read handwriting on a whiteboard sketch of a diagram.
+List every piece of handwritten text: words, labels, numbers. Ignore the drawn shapes,
+lines and arrows themselves, and do not describe the picture.
+Words that form one label (for example the text inside one box) are ONE item.
+For each item give a tight bounding box in pixels of the image you were given, with the
+origin at the top-left corner.
+Respond with ONE JSON object and nothing else:
+{"texts": [{"text": "Start", "x": 120, "y": 40, "width": 80, "height": 30}]}
+If there is no text, respond {"texts": []}."#;
+
+/// Read the handwriting in a PNG with a vision model.
+///
+/// Only OpenAI is wired up: it is the backend whose default model (gpt-4o)
+/// takes images. `image` may be a data URL or bare base64.
+pub async fn recognize_handwriting(
+    image: &str,
+    width: u32,
+    height: u32,
+    config: &LlmConfig,
+) -> Result<Vec<RecognizedText>, String> {
+    if config.backend != LlmBackend::OpenAI {
+        return Err(
+            "Reading handwriting needs the OpenAI backend. Open ⚙️, pick OpenAI, enter \
+             the key and click Apply — or untick \"Read handwriting with AI\"."
+                .to_string(),
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    {
+        let (api_key, model) = openai_credentials(config)?;
+        let url = if image.starts_with("data:") {
+            image.to_string()
+        } else {
+            format!("data:image/png;base64,{}", image)
+        };
+
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": VISION_PROMPT },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": format!("The image is {} x {} pixels.", width, height)
+                        },
+                        { "type": "image_url", "image_url": { "url": url, "detail": "high" } }
+                    ]
+                }
+            ],
+            // Transcription, not creativity.
+            "temperature": 0,
+            "max_tokens": config.max_tokens,
+            "response_format": { "type": "json_object" }
+        });
+
+        log::info!("Reading handwriting with OpenAI model {}", model);
+        let content = openai_chat(api_key, &body).await?;
+        parse_recognized_text(&content, width as f64, height as f64)
+    }
+    #[cfg(not(feature = "openai"))]
+    {
+        let _ = (image, width, height);
+        Err("OpenAI feature not enabled. Rebuild with --features openai".to_string())
+    }
+}
+
+/// Parse the vision model's answer, keeping only items that can be placed:
+/// non-blank text with a box that overlaps the image. Boxes are clamped to it.
+#[cfg_attr(not(feature = "openai"), allow(dead_code))]
+fn parse_recognized_text(
+    content: &str,
+    img_width: f64,
+    img_height: f64,
+) -> Result<Vec<RecognizedText>, String> {
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default)]
+        width: f64,
+        #[serde(default)]
+        height: f64,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default, alias = "items", alias = "text_regions")]
+        texts: Vec<Item>,
+    }
+
+    let start = content.find('{').ok_or("No JSON object in vision output")?;
+    let end = content.rfind('}').ok_or("No JSON object in vision output")?;
+    if end < start {
+        return Err("No JSON object in vision output".to_string());
+    }
+    let reply: Reply = serde_json::from_str(&content[start..=end])
+        .map_err(|e| format!("Vision output is not a text list: {}", e))?;
+
+    Ok(reply
+        .texts
+        .into_iter()
+        .filter_map(|item| {
+            let text = item.text.trim().to_string();
+            let finite = [item.x, item.y, item.width, item.height].iter().all(|v| v.is_finite());
+            if text.is_empty() || !finite {
+                return None;
+            }
+            let x0 = item.x.clamp(0.0, img_width);
+            let y0 = item.y.clamp(0.0, img_height);
+            let x1 = (item.x + item.width.max(0.0)).clamp(0.0, img_width);
+            let y1 = (item.y + item.height.max(0.0)).clamp(0.0, img_height);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            Some(RecognizedText { text, x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+        })
+        .collect())
+}
+
+/// System prompt for diagram enhancement.
+///
+/// The JSON shape spelled out here is exactly `drawio::DiagramStructure`, which
+/// the answer is deserialized into and then written to the .drawio file — so
+/// keep the two in step.
 const SYSTEM_PROMPT: &str = r#"You are an expert at converting hand-drawn diagrams into structured formats.
 Given the detected shapes and text, create a clean, organized diagram structure.
 
@@ -354,28 +521,103 @@ Rules:
 4. Arrows indicate flow direction
 5. Group related elements
 6. Maintain logical flow (typically top-to-bottom or left-to-right)
+7. Keep the canvas coordinate system you were given (pixels, origin top-left);
+   you may move nodes to align them, but keep them near where they were drawn.
 
-Output format: JSON with nodes (id, label, type, x, y, width, height) and edges (source, target, label)."#;
+Respond with ONE JSON object and nothing else, in exactly this shape:
+{
+  "diagram_type": "flowchart",
+  "nodes": [
+    {"id": "n1", "label": "Start", "shape_type": "terminator",
+     "x": 100, "y": 40, "width": 120, "height": 60}
+  ],
+  "edges": [
+    {"id": "e1", "source": "n1", "target": "n2", "label": null}
+  ]
+}
+shape_type is one of: process, decision, terminator, data, rectangle, diamond, ellipse, circle, triangle.
+Every edge's source and target must be the id of a node in "nodes"."#;
 
-/// Parse LLM output into diagram structure
+/// Parse LLM output into diagram structure.
+///
+/// Accepts the JSON anywhere in the reply (models like to wrap it in prose or
+/// a code fence), then repairs what can be repaired: missing or duplicate ids,
+/// undersized nodes, edges pointing at nodes that do not exist. An answer with
+/// no usable nodes for a canvas that has shapes is an error, so the caller
+/// falls back to the rules instead of exporting an empty diagram.
 fn parse_llm_output(
     content: &str,
     shapes: &[DetectedShape],
-    text_regions: &[TextRegion],
+    _text_regions: &[TextRegion],
 ) -> Result<DiagramStructure, String> {
-    // Try to find JSON in the response
     let json_start = content.find('{');
     let json_end = content.rfind('}');
-    
-    if let (Some(start), Some(end)) = (json_start, json_end) {
-        let json_str = &content[start..=end];
-        if let Ok(parsed) = serde_json::from_str::<DiagramStructure>(json_str) {
-            return Ok(parsed);
+
+    let (start, end) = match (json_start, json_end) {
+        (Some(start), Some(end)) if start < end => (start, end),
+        _ => return Err("No JSON object in LLM output".to_string()),
+    };
+
+    let mut structure = serde_json::from_str::<DiagramStructure>(&content[start..=end])
+        .map_err(|e| format!("LLM output is not a diagram structure: {}", e))?;
+
+    sanitize_structure(&mut structure);
+
+    if structure.nodes.is_empty() && shapes.iter().any(|s| is_container_shape(&s.shape_type)) {
+        return Err("LLM output has no nodes".to_string());
+    }
+
+    Ok(structure)
+}
+
+/// Make a model-supplied structure safe to export.
+fn sanitize_structure(structure: &mut DiagramStructure) {
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    for (i, node) in structure.nodes.iter_mut().enumerate() {
+        if node.id.trim().is_empty() || !seen.insert(node.id.clone()) {
+            node.id = format!("node-{}", i + 1);
+            seen.insert(node.id.clone());
+        }
+        if !node.x.is_finite() {
+            node.x = 0.0;
+        }
+        if !node.y.is_finite() {
+            node.y = 0.0;
+        }
+        if !node.width.is_finite() || node.width < 80.0 {
+            node.width = 80.0;
+        }
+        if !node.height.is_finite() || node.height < 40.0 {
+            node.height = 40.0;
         }
     }
-    
-    // Fall back to rule-based if parsing fails
-    Err("Failed to parse LLM output as JSON".to_string())
+
+    // Model edges carry no geometry, so one whose ends name no node cannot be
+    // placed at all.
+    let node_ids: HashSet<String> = structure.nodes.iter().map(|n| n.id.clone()).collect();
+    structure
+        .edges
+        .retain(|e| node_ids.contains(&e.source) && node_ids.contains(&e.target));
+
+    let mut seen = HashSet::new();
+    for (i, edge) in structure.edges.iter_mut().enumerate() {
+        if edge.id.trim().is_empty() || !seen.insert(edge.id.clone()) {
+            edge.id = format!("edge-{}", i + 1);
+            seen.insert(edge.id.clone());
+        }
+    }
+
+    if structure.diagram_type.trim().is_empty() {
+        structure.diagram_type = "generic".to_string();
+    }
+}
+
+/// Record which backend produced a structure.
+fn with_generator(mut structure: DiagramStructure, generator: &str) -> DiagramStructure {
+    structure.metadata.generator = Some(generator.to_string());
+    structure
 }
 
 /// Create basic structure without enhancement
@@ -610,6 +852,78 @@ mod tests {
         assert!(is_container_shape(&ShapeType::Rectangle));
         assert!(is_container_shape(&ShapeType::Circle));
         assert!(!is_container_shape(&ShapeType::Arrow));
+    }
+
+    #[test]
+    fn test_parse_accepts_type_alias_and_missing_fields() {
+        let reply = r#"Here you go:
+```json
+{"nodes": [
+   {"id": "a", "label": "Start", "type": "terminator", "x": 10, "y": 10, "width": 20, "height": 20},
+   {"id": "b", "label": "Work", "type": "process", "x": 10, "y": 120}
+ ],
+ "edges": [{"from": "a", "to": "b"}, {"source": "a", "target": "missing"}]}
+```"#;
+        let s = parse_llm_output(reply, &[], &[]).unwrap();
+
+        assert_eq!(s.nodes.len(), 2);
+        assert_eq!(s.nodes[0].shape_type, "terminator");
+        // Undersized and missing sizes are clamped to the export minimum.
+        assert_eq!(s.nodes[0].width, 80.0);
+        assert_eq!(s.nodes[1].height, 40.0);
+        // The edge to a node that does not exist is dropped; the other gets an id.
+        assert_eq!(s.edges.len(), 1);
+        assert_eq!(s.edges[0].source, "a");
+        assert!(!s.edges[0].id.is_empty());
+        assert_eq!(s.diagram_type, "generic");
+    }
+
+    #[test]
+    fn test_parse_rejects_non_json() {
+        assert!(parse_llm_output("Sorry, I can't help with that.", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn test_duplicate_node_ids_are_made_unique() {
+        let reply = r#"{"nodes": [{"id": "x", "label": "A"}, {"id": "x", "label": "B"}]}"#;
+        let s = parse_llm_output(reply, &[], &[]).unwrap();
+        assert_ne!(s.nodes[0].id, s.nodes[1].id);
+    }
+
+    #[tokio::test]
+    async fn test_builtin_backend_is_tagged() {
+        let s = enhance_diagram(&[], &[], "", &LlmConfig::default()).await.unwrap();
+        assert_eq!(s.metadata.generator.as_deref(), Some("builtin"));
+    }
+
+    #[test]
+    fn test_vision_reply_is_parsed_and_clamped() {
+        let reply = r#"{"texts": [
+            {"text": " Start ", "x": 10, "y": 20, "width": 50, "height": 15},
+            {"text": "edge", "x": 180, "y": 90, "width": 100, "height": 30},
+            {"text": "", "x": 0, "y": 0, "width": 10, "height": 10},
+            {"text": "off-image", "x": 500, "y": 500, "width": 10, "height": 10},
+            {"text": "no box"}
+        ]}"#;
+        let items = parse_recognized_text(reply, 200.0, 100.0).unwrap();
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "Start");
+        assert_eq!((items[0].x, items[0].y, items[0].width), (10.0, 20.0, 50.0));
+        // Clamped to the 200x100 image.
+        assert_eq!((items[1].width, items[1].height), (20.0, 10.0));
+    }
+
+    #[test]
+    fn test_vision_reply_without_text_is_empty_not_an_error() {
+        assert!(parse_recognized_text(r#"{"texts": []}"#, 10.0, 10.0).unwrap().is_empty());
+        assert!(parse_recognized_text("I see a diagram.", 10.0, 10.0).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_vision_needs_openai_backend() {
+        let err = recognize_handwriting("", 1, 1, &LlmConfig::default()).await.unwrap_err();
+        assert!(err.contains("OpenAI backend"));
     }
 
     #[test]

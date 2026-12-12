@@ -1,4 +1,4 @@
-import { useStore } from '../store';
+import { currentAiStructure, useStore } from '../store';
 
 export function StatusBar() {
   const {
@@ -14,7 +14,10 @@ export function StatusBar() {
     isAnalysisStale,
     showDetection,
     cleanupView,
+    aiLayoutView,
+    aiFormat,
   } = useStore();
+  const aiStructure = useStore(currentAiStructure);
 
   const strokeCount = strokes.length;
   const pointCount = strokes.reduce((sum, s) => sum + s.points.length, 0);
@@ -66,6 +69,14 @@ export function StatusBar() {
           <span className="status-item">
             Type: <strong>{processingResult.suggested_diagram_type}</strong>
           </span>
+          {aiLayoutView && !aiStructure && aiFormat && (
+            <span
+              className="status-item stale"
+              title="The canvas changed after the last 🤖 Format, so the drawing is shown as it is"
+            >
+              ⚠ AI layout out of date — run Format again
+            </span>
+          )}
           {isAnalysisStale && (showDetection || cleanupView) && (
             <span className="status-item stale" title="The canvas changed since the last Analyze">
               ⚠ stale

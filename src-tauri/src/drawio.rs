@@ -11,8 +11,14 @@ use quick_xml::Writer;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
-/// Diagram structure for export
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Diagram structure for export.
+///
+/// Produced by `llm::enhance_diagram` and written by
+/// `generate_xml_from_structure`. Every field has a serde default because the
+/// OpenAI / Ollama backends deserialize model output straight into this type,
+/// and a model that omits `style` or an edge `id` should not sink the parse.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DiagramStructure {
     pub diagram_type: String,
     pub nodes: Vec<DiagramNode>,
@@ -21,35 +27,55 @@ pub struct DiagramStructure {
 }
 
 /// A node in the diagram
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DiagramNode {
     pub id: String,
     pub label: String,
+    /// `process`, `decision`, `terminator`, `data`, or a raw shape name.
+    /// Models tend to call it `type`, so accept that too.
+    #[serde(alias = "type")]
     pub shape_type: String,
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Empty means "pick from `shape_type`".
     pub style: String,
 }
 
 /// An edge/connection in the diagram
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DiagramEdge {
     pub id: String,
+    #[serde(alias = "from")]
     pub source: String,
+    #[serde(alias = "to")]
     pub target: String,
     pub label: Option<String>,
     pub style: String,
+    /// Where the drawn connector started / ended. Used as the edge's geometry
+    /// when `source` / `target` name no node, so a dangling arrow is still
+    /// drawn instead of collapsing to nothing in draw.io.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_point: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_point: Option<(f64, f64)>,
 }
 
 /// Diagram metadata
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DiagramMetadata {
     pub title: Option<String>,
     pub author: Option<String>,
     pub created_at: Option<String>,
     pub version: Option<String>,
+    /// Which backend actually produced the structure (`builtin`, `openai`,
+    /// `ollama`, …), with `rules-fallback` when a model's answer could not be
+    /// used. Lets the UI say so instead of passing the fallback off as AI output.
+    pub generator: Option<String>,
 }
 
 /// Style presets for different shape types
@@ -99,6 +125,35 @@ pub fn generate_xml(
     text_regions: &[TextRegion],
     options: &ExportOptions,
 ) -> Result<String, String> {
+    write_document(options, |writer, cell_id| {
+        // Convert shapes to cells
+        let shape_id_map = write_shapes(writer, shapes, text_regions, cell_id)?;
+
+        // Write connectors
+        write_connectors(writer, shapes, &shape_id_map, cell_id)?;
+
+        // Any remaining text becomes a standalone label
+        let containers: Vec<Rect> = shapes
+            .iter()
+            .filter(|s| !is_connector(&s.shape_type))
+            .map(|s| Rect::of_shape(s))
+            .collect();
+        let orphans = write_orphan_text(writer, &containers, &[], text_regions, cell_id)?;
+        if orphans > 0 {
+            println!("[DRAWIO] Wrote {} standalone text cells", orphans);
+        }
+        Ok(())
+    })
+}
+
+/// Write the mxfile / diagram / mxGraphModel / root envelope and the two
+/// default parent cells draw.io requires, then hand the writer to `body` with
+/// the next free cell id. Both export paths go through here so the files they
+/// produce differ only in their cells.
+fn write_document<F>(options: &ExportOptions, body: F) -> Result<String, String>
+where
+    F: FnOnce(&mut Writer<Cursor<Vec<u8>>>, &mut i32) -> Result<(), String>,
+{
     let mut writer = Writer::new(Cursor::new(Vec::new()));
 
     // XML declaration
@@ -158,40 +213,14 @@ pub fn generate_xml(
     write_cell(&mut writer, "0", "", "")?;
     write_cell_with_parent(&mut writer, "1", "0")?;
 
-    // Cell ID counter
     let mut cell_id = 2;
+    body(&mut writer, &mut cell_id)?;
 
-    // Convert shapes to cells
-    let shape_id_map = write_shapes(&mut writer, shapes, text_regions, &mut cell_id)?;
-
-    // Write connectors
-    write_connectors(&mut writer, shapes, &shape_id_map, &mut cell_id)?;
-
-    // Any remaining text becomes a standalone label
-    let orphans = write_orphan_text(&mut writer, shapes, text_regions, &mut cell_id)?;
-    if orphans > 0 {
-        println!("[DRAWIO] Wrote {} standalone text cells", orphans);
+    for tag in ["root", "mxGraphModel", "diagram", "mxfile"] {
+        writer
+            .write_event(Event::End(BytesEnd::new(tag)))
+            .map_err(|e| e.to_string())?;
     }
-
-    // Close root
-    writer
-        .write_event(Event::End(BytesEnd::new("root")))
-        .map_err(|e| e.to_string())?;
-
-    // Close mxGraphModel
-    writer
-        .write_event(Event::End(BytesEnd::new("mxGraphModel")))
-        .map_err(|e| e.to_string())?;
-
-    // Close diagram
-    writer
-        .write_event(Event::End(BytesEnd::new("diagram")))
-        .map_err(|e| e.to_string())?;
-
-    // Close mxfile
-    writer
-        .write_event(Event::End(BytesEnd::new("mxfile")))
-        .map_err(|e| e.to_string())?;
 
     let xml_bytes = writer.into_inner().into_inner();
     String::from_utf8(xml_bytes).map_err(|e| e.to_string())
@@ -268,8 +297,8 @@ fn write_shapes(
             &style,
             shape.bounds.x,
             shape.bounds.y,
-            shape.bounds.width.max(80.0),
-            shape.bounds.height.max(40.0),
+            shape.bounds.width.max(MIN_NODE_WIDTH),
+            shape.bounds.height.max(MIN_NODE_HEIGHT),
         )?;
 
         *cell_id += 1;
@@ -400,84 +429,50 @@ fn write_edge_cell_with_points(
         .write_event(Event::Start(cell))
         .map_err(|e| e.to_string())?;
 
-    // For standalone lines (no source/target), use absolute geometry with points
-    let is_standalone = source.map_or(true, |s| s.is_empty()) && target.map_or(true, |t| t.is_empty());
-    
-    if is_standalone {
-        if let (Some((sx, sy)), Some((ex, ey))) = (start_point, end_point) {
-            // Use absolute positioning with mxPoint elements
-            let mut geometry = BytesStart::new("mxGeometry");
-            geometry.push_attribute(("relative", "1"));
-            geometry.push_attribute(("as", "geometry"));
-            writer
-                .write_event(Event::Start(geometry))
-                .map_err(|e| e.to_string())?;
-            
-            // Source point (absolute)
-            let sx_str = format!("{:.0}", sx);
-            let sy_str = format!("{:.0}", sy);
-            let mut source_pt = BytesStart::new("mxPoint");
-            source_pt.push_attribute(("x", sx_str.as_str()));
-            source_pt.push_attribute(("y", sy_str.as_str()));
-            source_pt.push_attribute(("as", "sourcePoint"));
-            writer
-                .write_event(Event::Empty(source_pt))
-                .map_err(|e| e.to_string())?;
-            
-            // Target point (absolute)
-            let ex_str = format!("{:.0}", ex);
-            let ey_str = format!("{:.0}", ey);
-            let mut target_pt = BytesStart::new("mxPoint");
-            target_pt.push_attribute(("x", ex_str.as_str()));
-            target_pt.push_attribute(("y", ey_str.as_str()));
-            target_pt.push_attribute(("as", "targetPoint"));
-            writer
-                .write_event(Event::Empty(target_pt))
-                .map_err(|e| e.to_string())?;
-            
-            writer
-                .write_event(Event::End(BytesEnd::new("mxGeometry")))
-                .map_err(|e| e.to_string())?;
-        } else {
-            // Fallback: relative geometry
-            let mut geometry = BytesStart::new("mxGeometry");
-            geometry.push_attribute(("relative", "1"));
-            geometry.push_attribute(("as", "geometry"));
-            writer
-                .write_event(Event::Empty(geometry))
-                .map_err(|e| e.to_string())?;
-        }
-    } else {
-        // Connected edge: use relative geometry
-        let mut geometry = BytesStart::new("mxGeometry");
-        geometry.push_attribute(("relative", "1"));
-        geometry.push_attribute(("as", "geometry"));
+    // Each end is either attached to a vertex or pinned to an absolute point.
+    // A point is written only for an end with no vertex: draw.io ignores it
+    // otherwise, and without it a loose end has nowhere to be drawn. Handling
+    // the ends separately covers the half-attached case (an arrow from a box
+    // pointing at empty space), which an all-or-nothing check left degenerate.
+    let loose = |terminal: Option<&str>| terminal.map_or(true, |t| t.is_empty());
+    let points = [
+        (if loose(source) { start_point } else { None }, "sourcePoint"),
+        (if loose(target) { end_point } else { None }, "targetPoint"),
+    ];
+
+    let mut geometry = BytesStart::new("mxGeometry");
+    geometry.push_attribute(("relative", "1"));
+    geometry.push_attribute(("as", "geometry"));
+
+    if points.iter().all(|(p, _)| p.is_none()) {
         writer
             .write_event(Event::Empty(geometry))
+            .map_err(|e| e.to_string())?;
+    } else {
+        writer
+            .write_event(Event::Start(geometry))
+            .map_err(|e| e.to_string())?;
+        for (point, role) in points {
+            if let Some((x, y)) = point {
+                let x_str = format!("{:.0}", x);
+                let y_str = format!("{:.0}", y);
+                let mut pt = BytesStart::new("mxPoint");
+                pt.push_attribute(("x", x_str.as_str()));
+                pt.push_attribute(("y", y_str.as_str()));
+                pt.push_attribute(("as", role));
+                writer
+                    .write_event(Event::Empty(pt))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("mxGeometry")))
             .map_err(|e| e.to_string())?;
     }
 
     writer
         .write_event(Event::End(BytesEnd::new("mxCell")))
         .map_err(|e| e.to_string())
-}
-
-/// Write an edge cell (legacy - kept for compatibility)
-fn write_edge_cell(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    id: &str,
-    parent: &str,
-    value: &str,
-    style: &str,
-    source: &str,
-    target: &str,
-) -> Result<(), String> {
-    write_edge_cell_with_points(
-        writer, id, parent, value, style,
-        if source.is_empty() { None } else { Some(source) },
-        if target.is_empty() { None } else { Some(target) },
-        None, None,
-    )
 }
 
 /// Find label text that belongs to a shape
@@ -495,48 +490,78 @@ fn find_label_for_shape(shape: &DetectedShape, text_regions: &[TextRegion]) -> S
 /// that shape's label.
 const LABEL_MARGIN: f64 = 20.0;
 
-/// True when the text region's centre sits inside the shape (plus margin).
-fn text_belongs_to_shape(text: &TextRegion, shape: &DetectedShape) -> bool {
+/// An axis-aligned box: a detected shape's bounds or a structure node's.
+#[derive(Debug, Clone, Copy)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Rect {
+    fn of_shape(shape: &DetectedShape) -> Self {
+        Rect {
+            x: shape.bounds.x,
+            y: shape.bounds.y,
+            width: shape.bounds.width,
+            height: shape.bounds.height,
+        }
+    }
+
+    fn of_node(node: &DiagramNode) -> Self {
+        Rect { x: node.x, y: node.y, width: node.width, height: node.height }
+    }
+}
+
+/// True when the text region's centre sits inside the box (plus margin).
+///
+/// The single predicate for "this text is that container's label": both the
+/// label lookup and `write_orphan_text` use it, so a region is never written
+/// twice or dropped between the two.
+fn text_belongs_to(text: &TextRegion, rect: &Rect) -> bool {
     let text_cx = text.bounds.x + text.bounds.width / 2.0;
     let text_cy = text.bounds.y + text.bounds.height / 2.0;
 
-    text_cx >= shape.bounds.x - LABEL_MARGIN
-        && text_cx <= shape.bounds.x + shape.bounds.width + LABEL_MARGIN
-        && text_cy >= shape.bounds.y - LABEL_MARGIN
-        && text_cy <= shape.bounds.y + shape.bounds.height + LABEL_MARGIN
+    text_cx >= rect.x - LABEL_MARGIN
+        && text_cx <= rect.x + rect.width + LABEL_MARGIN
+        && text_cy >= rect.y - LABEL_MARGIN
+        && text_cy <= rect.y + rect.height + LABEL_MARGIN
 }
 
-/// Emit text that no shape claimed as its label as free-standing draw.io text
-/// cells. Without this, anything written outside a box is silently dropped from
-/// the export.
+fn text_belongs_to_shape(text: &TextRegion, shape: &DetectedShape) -> bool {
+    text_belongs_to(text, &Rect::of_shape(shape))
+}
+
+fn is_connector(shape_type: &crate::shapes::ShapeType) -> bool {
+    use crate::shapes::ShapeType;
+    matches!(shape_type, ShapeType::Arrow | ShapeType::Line | ShapeType::Connector)
+}
+
+/// Emit text that no container claimed as its label as free-standing draw.io
+/// text cells. Without this, anything written outside a box is silently dropped
+/// from the export.
+///
+/// `used_labels` covers the structure export, where a model may have moved a
+/// node away from the text it took its label from: text already used verbatim
+/// as a label is not repeated as a loose cell.
 fn write_orphan_text(
     writer: &mut Writer<Cursor<Vec<u8>>>,
-    shapes: &[DetectedShape],
+    containers: &[Rect],
+    used_labels: &[&str],
     text_regions: &[TextRegion],
     cell_id: &mut i32,
 ) -> Result<usize, String> {
-    use crate::shapes::ShapeType;
-
-    // Connectors become edges, not vertices, so they never own a label here.
-    let containers: Vec<&DetectedShape> = shapes
-        .iter()
-        .filter(|s| {
-            !matches!(
-                s.shape_type,
-                ShapeType::Arrow | ShapeType::Line | ShapeType::Connector
-            )
-        })
-        .collect();
-
     let mut written = 0;
     for text in text_regions {
-        if text.text.trim().is_empty() {
+        let trimmed = text.text.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if containers
-            .iter()
-            .any(|shape| text_belongs_to_shape(text, shape))
-        {
+        if containers.iter().any(|rect| text_belongs_to(text, rect)) {
+            continue;
+        }
+        if used_labels.iter().any(|label| label.contains(trimmed)) {
             continue;
         }
 
@@ -656,129 +681,109 @@ fn chrono_timestamp() -> String {
     format!("{}", duration.as_secs())
 }
 
-/// Generate draw.io XML from a DiagramStructure
+/// Generate draw.io XML from a `DiagramStructure` — the AI Format result.
+///
+/// Node and edge geometry come from the structure, not from the detected
+/// shapes. `text_regions` (OCR plus typed text, as for `generate_xml`) is only
+/// consulted for text the structure did not place: anything that is neither
+/// inside a node nor already used as a label becomes a free-standing text
+/// cell, so notes written beside the diagram survive the AI version too.
 pub fn generate_xml_from_structure(
     structure: &DiagramStructure,
+    text_regions: &[TextRegion],
     options: &ExportOptions,
 ) -> Result<String, String> {
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    write_document(options, |writer, cell_id| {
+        let mut id_map = std::collections::HashMap::new();
 
-    // XML declaration
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
-        .map_err(|e| e.to_string())?;
+        for node in &structure.nodes {
+            let current_id = cell_id.to_string();
+            if !node.id.is_empty() {
+                id_map.insert(node.id.as_str(), current_id.clone());
+            }
+            let style = if node.style.trim().is_empty() {
+                get_style_for_type(&node.shape_type)
+            } else {
+                node.style.clone()
+            };
 
-    // mxfile root
-    let mut mxfile = BytesStart::new("mxfile");
-    mxfile.push_attribute(("host", "RustWhiteboard"));
-    mxfile.push_attribute(("modified", chrono_timestamp().as_str()));
-    writer
-        .write_event(Event::Start(mxfile))
-        .map_err(|e| e.to_string())?;
+            write_shape_cell(
+                writer,
+                &current_id,
+                "1",
+                &node.label,
+                &style,
+                node.x,
+                node.y,
+                node.width.max(MIN_NODE_WIDTH),
+                node.height.max(MIN_NODE_HEIGHT),
+            )?;
+            *cell_id += 1;
+        }
 
-    // diagram
-    let mut diagram = BytesStart::new("diagram");
-    diagram.push_attribute(("id", "diagram-1"));
-    diagram.push_attribute(("name", options.filename.as_str()));
-    writer
-        .write_event(Event::Start(diagram))
-        .map_err(|e| e.to_string())?;
+        let mut dropped = 0;
+        for edge in &structure.edges {
+            let source = id_map.get(edge.source.as_str()).map(String::as_str);
+            let target = id_map.get(edge.target.as_str()).map(String::as_str);
 
-    // mxGraphModel
-    let mut model = BytesStart::new("mxGraphModel");
-    model.push_attribute(("grid", "1"));
-    model.push_attribute(("gridSize", "10"));
-    let pw = options.page_width.to_string();
-    let ph = options.page_height.to_string();
-    model.push_attribute(("pageWidth", pw.as_str()));
-    model.push_attribute(("pageHeight", ph.as_str()));
-    writer
-        .write_event(Event::Start(model))
-        .map_err(|e| e.to_string())?;
+            // An edge draw.io can place needs each end either attached to a
+            // node or pinned to a point; anything else renders as nothing.
+            let placeable = (source.is_some() || edge.source_point.is_some())
+                && (target.is_some() || edge.target_point.is_some());
+            if !placeable {
+                dropped += 1;
+                continue;
+            }
 
-    // root
-    writer
-        .write_event(Event::Start(BytesStart::new("root")))
-        .map_err(|e| e.to_string())?;
+            let style = if edge.style.trim().is_empty() {
+                StylePresets::arrow().to_string()
+            } else {
+                edge.style.clone()
+            };
 
-    // Default cells
-    write_cell(&mut writer, "0", "", "")?;
-    write_cell_with_parent(&mut writer, "1", "0")?;
+            write_edge_cell_with_points(
+                writer,
+                &cell_id.to_string(),
+                "1",
+                edge.label.as_deref().unwrap_or(""),
+                &style,
+                source,
+                target,
+                edge.source_point,
+                edge.target_point,
+            )?;
+            *cell_id += 1;
+        }
+        if dropped > 0 {
+            println!("[DRAWIO] Dropped {} edges with no resolvable endpoints", dropped);
+        }
 
-    // Nodes
-    for (i, node) in structure.nodes.iter().enumerate() {
-        let id = format!("{}", i + 2);
-        let style = if node.style.is_empty() {
-            get_style_for_type(&node.shape_type)
-        } else {
-            node.style.clone()
-        };
-
-        write_shape_cell(
-            &mut writer,
-            &id,
-            "1",
-            &node.label,
-            &style,
-            node.x,
-            node.y,
-            node.width,
-            node.height,
-        )?;
-    }
-
-    // Edges
-    let node_offset = structure.nodes.len() + 2;
-    for (i, edge) in structure.edges.iter().enumerate() {
-        let id = format!("{}", node_offset + i);
-        let style = if edge.style.is_empty() {
-            StylePresets::arrow().to_string()
-        } else {
-            edge.style.clone()
-        };
-
-        // Map source/target IDs
-        let source_idx = structure
+        let containers: Vec<Rect> = structure.nodes.iter().map(Rect::of_node).collect();
+        let used_labels: Vec<&str> = structure
             .nodes
             .iter()
-            .position(|n| n.id == edge.source)
-            .map(|i| format!("{}", i + 2))
-            .unwrap_or_default();
-        let target_idx = structure
-            .nodes
-            .iter()
-            .position(|n| n.id == edge.target)
-            .map(|i| format!("{}", i + 2))
-            .unwrap_or_default();
+            .map(|n| n.label.as_str())
+            .chain(structure.edges.iter().filter_map(|e| e.label.as_deref()))
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let orphans =
+            write_orphan_text(writer, &containers, &used_labels, text_regions, cell_id)?;
+        if orphans > 0 {
+            println!("[DRAWIO] Wrote {} standalone text cells", orphans);
+        }
 
-        write_edge_cell(
-            &mut writer,
-            &id,
-            "1",
-            edge.label.as_deref().unwrap_or(""),
-            &style,
-            &source_idx,
-            &target_idx,
-        )?;
-    }
-
-    // Close elements
-    writer
-        .write_event(Event::End(BytesEnd::new("root")))
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_event(Event::End(BytesEnd::new("mxGraphModel")))
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_event(Event::End(BytesEnd::new("diagram")))
-        .map_err(|e| e.to_string())?;
-    writer
-        .write_event(Event::End(BytesEnd::new("mxfile")))
-        .map_err(|e| e.to_string())?;
-
-    let xml_bytes = writer.into_inner().into_inner();
-    String::from_utf8(xml_bytes).map_err(|e| e.to_string())
+        println!(
+            "[DRAWIO] Structure export: {} nodes, {} edges",
+            structure.nodes.len(),
+            structure.edges.len() - dropped
+        );
+        Ok(())
+    })
 }
+
+/// Minimum vertex size, shared with the detected-shape export.
+const MIN_NODE_WIDTH: f64 = 80.0;
+const MIN_NODE_HEIGHT: f64 = 40.0;
 
 /// Get style string for node type
 fn get_style_for_type(shape_type: &str) -> String {
@@ -907,6 +912,87 @@ mod tests {
         assert!(StylePresets::diamond().contains("rhombus"));
         assert!(StylePresets::circle().contains("ellipse"));
         assert!(StylePresets::arrow().contains("endArrow=classic"));
+    }
+
+    fn node(id: &str, label: &str, x: f64, y: f64) -> DiagramNode {
+        DiagramNode {
+            id: id.to_string(),
+            label: label.to_string(),
+            shape_type: "process".to_string(),
+            x,
+            y,
+            width: 120.0,
+            height: 60.0,
+            style: String::new(),
+        }
+    }
+
+    fn edge(source: &str, target: &str) -> DiagramEdge {
+        DiagramEdge {
+            id: format!("{}-{}", source, target),
+            source: source.to_string(),
+            target: target.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_structure_export_writes_nodes_and_resolved_edges() {
+        let structure = DiagramStructure {
+            nodes: vec![node("a", "Start", 0.0, 0.0), node("b", "End", 0.0, 200.0)],
+            edges: vec![edge("a", "b")],
+            ..Default::default()
+        };
+
+        let xml = generate_xml_from_structure(&structure, &[], &test_options()).unwrap();
+
+        assert!(xml.contains("value=\"Start\""));
+        assert!(xml.contains("value=\"End\""));
+        // Nodes take cell ids 2 and 3; the edge must point at those, not at
+        // the structure's own ids.
+        assert!(xml.contains("source=\"2\""));
+        assert!(xml.contains("target=\"3\""));
+        assert!(xml.contains("type=\"device\""));
+    }
+
+    #[test]
+    fn test_structure_export_drops_unplaceable_edges_but_keeps_pinned_ones() {
+        let dangling = DiagramEdge {
+            target_point: Some((400.0, 400.0)),
+            ..edge("a", "")
+        };
+        let structure = DiagramStructure {
+            nodes: vec![node("a", "Start", 0.0, 0.0)],
+            edges: vec![edge("a", "nowhere"), dangling],
+            ..Default::default()
+        };
+
+        let xml = generate_xml_from_structure(&structure, &[], &test_options()).unwrap();
+
+        assert_eq!(xml.matches("edge=\"1\"").count(), 1);
+        assert!(xml.contains("targetPoint"));
+    }
+
+    #[test]
+    fn test_structure_export_keeps_loose_text_but_not_used_labels() {
+        let structure = DiagramStructure {
+            nodes: vec![node("a", "Start", 0.0, 0.0)],
+            ..Default::default()
+        };
+        let text = vec![
+            // Inside the node: its label, not a loose cell.
+            text_region("t1", "Start", 20.0, 20.0),
+            // Far away but already used verbatim as a label (the model moved
+            // the node): not repeated.
+            text_region("t2", "Start", 600.0, 600.0),
+            // Far away and unused: a free-standing note.
+            text_region("t3", "Note", 600.0, 300.0),
+        ];
+
+        let xml = generate_xml_from_structure(&structure, &text, &test_options()).unwrap();
+
+        assert_eq!(xml.matches("strokeColor=none").count(), 1);
+        assert!(xml.contains("value=\"Note\""));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { useRef, useEffect, useCallback, useMemo, useState } from 'react';
-import { useStore, Point } from '../store';
+import { useStore, Point, currentAiStructure } from '../store';
+import { buildAiLayout } from '../lib/aiLayout';
 import {
   annotationBounds,
   hitTestAnnotation,
@@ -15,6 +16,7 @@ import {
 } from '../lib/geometry';
 import {
   drawCleanShapes,
+  drawAiLayout,
   drawDetectionOverlay,
   drawStroke,
   drawTextAnnotations,
@@ -70,6 +72,7 @@ export function Canvas() {
     fontSize,
     showDetection,
     cleanupView,
+    aiLayoutView,
     processingResult,
     isAnalysisStale,
     selectedShapeId,
@@ -95,6 +98,16 @@ export function Canvas() {
   const view: View = useMemo(() => ({ zoom, panX, panY }), [zoom, panX, panY]);
   // The clean-up view needs something to draw; fall back to the raw strokes.
   const showClean = cleanupView && (processingResult?.shapes.length ?? 0) > 0;
+  // The AI layout view shows nothing once the result stops describing the
+  // canvas (see currentAiStructure), so the drawing reappears as it is.
+  const aiStructure = useStore(currentAiStructure);
+  const aiLayout = useMemo(
+    () =>
+      aiLayoutView && aiStructure
+        ? buildAiLayout(aiStructure, processingResult?.text_regions ?? [], textAnnotations)
+        : null,
+    [aiLayoutView, aiStructure, processingResult, textAnnotations]
+  );
 
   // Get canvas context
   const getCtx = useCallback(() => {
@@ -212,7 +225,14 @@ export function Canvas() {
     // Draw grid
     drawGrid(ctx, width, height);
 
-    if (showClean && processingResult) {
+    if (aiLayout) {
+      // Strokes stay faintly underneath so the layout can be compared with
+      // what was drawn; the layout itself carries the text it keeps.
+      for (const stroke of strokes) {
+        drawStroke(ctx, stroke, view, 0.15);
+      }
+      drawAiLayout(ctx, aiLayout, view, theme);
+    } else if (showClean && processingResult) {
       // Straightened geometry stands in for the strokes it was detected from;
       // anything unrecognised stays visible, faded, so nothing disappears.
       drawCleanShapes(ctx, processingResult.shapes, view, theme);
@@ -230,7 +250,7 @@ export function Canvas() {
       drawStroke(ctx, currentStroke, view);
     }
 
-    drawTextAnnotations(ctx, textAnnotations, view, editingTextId);
+    if (!aiLayout) drawTextAnnotations(ctx, textAnnotations, view, editingTextId);
 
     if (showDetection && processingResult) {
       drawDetectionOverlay(ctx, processingResult, view, isAnalysisStale, selectedShapeId);
@@ -248,6 +268,7 @@ export function Canvas() {
     editingTextId,
     showDetection,
     showClean,
+    aiLayout,
     processingResult,
     isAnalysisStale,
     selectedShapeId,

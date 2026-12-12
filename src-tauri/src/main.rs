@@ -244,6 +244,73 @@ async fn process_canvas(
     })
 }
 
+/// Where an image sent for handwriting recognition sits in canvas space.
+///
+/// The frontend renders the strokes off-screen cropped to the drawing, so a
+/// pixel `(px, py)` of that image is canvas point
+/// `(origin_x + px / scale, origin_y + py / scale)` whatever the current
+/// zoom and pan.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImageFrame {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageFrame {
+    fn to_canvas_region(&self, item: &llm::RecognizedText) -> ocr::TextRegion {
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let height = item.height / scale;
+        ocr::TextRegion {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: item.text.clone(),
+            bounds: ocr::TextBounds {
+                x: self.origin_x + item.x / scale,
+                y: self.origin_y + item.y / scale,
+                width: item.width / scale,
+                height,
+            },
+            // The model gives no score; it is far better than the placeholder
+            // fallback but still a reading, not typed text.
+            confidence: 0.9,
+            font_size_estimate: (height * 0.8).clamp(8.0, 72.0),
+        }
+    }
+}
+
+/// Read the handwriting in an off-screen render of the strokes with a vision
+/// model and make the result the OCR text.
+///
+/// Replaces `AppState.ocr_text` wholesale, like `process_canvas` does, so it
+/// must run *after* that in the same analysis. On error the OCR result is left
+/// as it was.
+#[tauri::command]
+async fn recognize_handwriting(
+    state: State<'_, AppState>,
+    image_data: String,
+    frame: ImageFrame,
+) -> Result<Vec<ocr::TextRegion>, String> {
+    let config = {
+        let guard = state.llm_config.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+
+    println!(
+        "[OCR] recognize_handwriting: {}x{} image at ({:.0}, {:.0}) scale {:.2}",
+        frame.width, frame.height, frame.origin_x, frame.origin_y, frame.scale
+    );
+    let items = llm::recognize_handwriting(&image_data, frame.width, frame.height, &config).await?;
+    let regions: Vec<ocr::TextRegion> =
+        items.iter().map(|item| frame.to_canvas_region(item)).collect();
+    println!("[OCR] Vision read {} text items", regions.len());
+
+    let mut ocr_state = state.ocr_text.lock().map_err(|e| e.to_string())?;
+    *ocr_state = regions.clone();
+    Ok(regions)
+}
+
 /// Use LLM to enhance and format the diagram structure
 #[tauri::command]
 async fn enhance_with_llm(
@@ -255,10 +322,9 @@ async fn enhance_with_llm(
         let guard = state.detected_shapes.lock().map_err(|e| e.to_string())?;
         guard.clone()
     };
-    let text_regions = {
-        let guard = state.ocr_text.lock().map_err(|e| e.to_string())?;
-        guard.clone()
-    };
+    // OCR text plus typed text, as the export sees it — otherwise labels typed
+    // with the text tool never reach the model.
+    let text_regions = merged_text_regions(&state)?;
     let config = {
         let guard = state.llm_config.lock().map_err(|e| e.to_string())?;
         guard.clone()
@@ -373,23 +439,13 @@ async fn generate_drawio(
     state: State<'_, AppState>,
     options: ExportOptions,
 ) -> Result<String, String> {
+    let text_regions = merged_text_regions(&state)?;
     let shapes = state.detected_shapes.lock().map_err(|e| e.to_string())?;
-    let ocr_regions = state.ocr_text.lock().map_err(|e| e.to_string())?;
-    let annotations = state.text_annotations.lock().map_err(|e| e.to_string())?;
-
-    // Typed text goes last so it wins the label slot when it overlaps an OCR
-    // region for the same shape.
-    let text_regions: Vec<ocr::TextRegion> = ocr_regions
-        .iter()
-        .cloned()
-        .chain(annotations.iter().map(TextAnnotation::to_text_region))
-        .collect();
 
     println!(
-        "[DRAWIO] generate_drawio: {} shapes, {} ocr regions, {} annotations",
+        "[DRAWIO] generate_drawio: {} shapes, {} text regions",
         shapes.len(),
-        ocr_regions.len(),
-        annotations.len()
+        text_regions.len()
     );
     for shape in shapes.iter() {
         println!("[DRAWIO]   Shape: {:?} at ({}, {}) {}x{}", 
@@ -405,6 +461,21 @@ async fn generate_drawio(
     result
 }
 
+/// OCR regions followed by the typed annotations.
+///
+/// Typed text goes last so it wins the label slot when it overlaps an OCR
+/// region for the same shape. Every consumer of "the diagram's text" — both
+/// export paths and the LLM context — reads it through here.
+fn merged_text_regions(state: &AppState) -> Result<Vec<ocr::TextRegion>, String> {
+    let ocr_regions = state.ocr_text.lock().map_err(|e| e.to_string())?;
+    let annotations = state.text_annotations.lock().map_err(|e| e.to_string())?;
+    Ok(ocr_regions
+        .iter()
+        .cloned()
+        .chain(annotations.iter().map(TextAnnotation::to_text_region))
+        .collect())
+}
+
 /// Export the diagram to a .drawio file
 #[tauri::command]
 async fn export_drawio_file(
@@ -415,14 +486,55 @@ async fn export_drawio_file(
     println!("[EXPORT] export_drawio_file called with path: {}", path);
 
     let xml = generate_drawio(state, options).await?;
-    println!("[EXPORT] Generated {} bytes of XML", xml.len());
-    println!("[EXPORT] XML preview:\n{}", &xml[..xml.len().min(500)]);
+    write_drawio(&path, &xml)
+}
 
-    std::fs::write(&path, &xml)
-        .map_err(|e| {
-            println!("[EXPORT] ❌ Failed to write file: {}", e);
-            format!("Failed to write file: {}", e)
-        })?;
+/// Generate draw.io XML from an AI Format result.
+///
+/// The structure is passed in rather than kept in `AppState`: the frontend
+/// owns it and knows when it stopped describing the canvas. Text comes from
+/// the state as usual, for the notes the structure did not place.
+#[tauri::command]
+async fn generate_drawio_from_structure(
+    state: State<'_, AppState>,
+    structure: drawio::DiagramStructure,
+    options: ExportOptions,
+) -> Result<String, String> {
+    let text_regions = merged_text_regions(&state)?;
+    println!(
+        "[DRAWIO] generate_drawio_from_structure: {} nodes, {} edges, {} text regions ({})",
+        structure.nodes.len(),
+        structure.edges.len(),
+        text_regions.len(),
+        structure.metadata.generator.as_deref().unwrap_or("unknown")
+    );
+    drawio::generate_xml_from_structure(&structure, &text_regions, &options)
+}
+
+/// Export an AI Format result to a .drawio file.
+#[tauri::command]
+async fn export_drawio_structure_file(
+    state: State<'_, AppState>,
+    path: String,
+    structure: drawio::DiagramStructure,
+    options: ExportOptions,
+) -> Result<(), String> {
+    println!("[EXPORT] export_drawio_structure_file called with path: {}", path);
+
+    let xml = generate_drawio_from_structure(state, structure, options).await?;
+    write_drawio(&path, &xml)
+}
+
+fn write_drawio(path: &str, xml: &str) -> Result<(), String> {
+    println!("[EXPORT] Generated {} bytes of XML", xml.len());
+    // Cut on a char boundary: labels are often non-ASCII (e.g. Japanese).
+    let preview_end = xml.char_indices().nth(500).map_or(xml.len(), |(i, _)| i);
+    println!("[EXPORT] XML preview:\n{}", &xml[..preview_end]);
+
+    std::fs::write(path, xml).map_err(|e| {
+        println!("[EXPORT] ❌ Failed to write file: {}", e);
+        format!("Failed to write file: {}", e)
+    })?;
 
     println!("[EXPORT] ✅ Successfully wrote file to {}", path);
     Ok(())
@@ -609,12 +721,15 @@ fn main() {
             get_strokes,
             process_canvas,
             enhance_with_llm,
+            recognize_handwriting,
             update_text_labels,
             sync_text_annotations,
             update_shape_type,
             delete_shape,
             generate_drawio,
             export_drawio_file,
+            generate_drawio_from_structure,
+            export_drawio_structure_file,
             export_png_file,
             export_svg_file,
             import_drawio_file,
@@ -688,6 +803,25 @@ mod tests {
         assert_eq!(region.bounds.height, 20.0);
         assert_eq!(region.font_size_estimate, 14.0);
         assert_eq!(region.confidence, 1.0);
+    }
+
+    #[test]
+    fn test_image_pixels_map_back_to_canvas_space() {
+        let frame = ImageFrame { origin_x: 100.0, origin_y: 50.0, scale: 2.0, width: 400, height: 200 };
+        let item = llm::RecognizedText {
+            text: "Start".to_string(),
+            x: 40.0,
+            y: 20.0,
+            width: 60.0,
+            height: 30.0,
+        };
+
+        let region = frame.to_canvas_region(&item);
+
+        assert_eq!(region.text, "Start");
+        assert_eq!((region.bounds.x, region.bounds.y), (120.0, 60.0));
+        assert_eq!((region.bounds.width, region.bounds.height), (30.0, 15.0));
+        assert_eq!(region.font_size_estimate, 12.0);
     }
 
     #[test]

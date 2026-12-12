@@ -1,9 +1,11 @@
-import { useStore } from '../store';
+import { currentAiStructure, useStore } from '../store';
+import type { DiagramStructure } from '../store';
 import { api } from './api';
 import { ensureAnalyzed, syncCanvas } from './pipeline';
 import { clearAutosave } from './autosave';
 import { renderPngDataUrl, type ExportSource } from './imageExport';
 import { toSvg } from './svg';
+import { buildAiLayout } from './aiLayout';
 import { withMeasuredSize } from './text';
 import type { ExportOptions } from './api';
 
@@ -13,15 +15,58 @@ import type { ExportOptions } from './api';
  * called from anywhere.
  */
 
-function exportOptions(): ExportOptions {
+function exportOptions(filename = 'Untitled'): ExportOptions {
   return {
-    filename: 'Untitled',
+    filename,
     include_grid: true,
     page_width: 1920,
     page_height: 1080,
     theme: useStore.getState().theme,
   };
 }
+
+/** Which diagram a .drawio export writes. */
+export type DrawioSource =
+  | { kind: 'ai'; structure: DiagramStructure }
+  | { kind: 'detected'; aiWasStale: boolean };
+
+/**
+ * Bring the backend up to date and decide what the export writes: the AI Format
+ * result when the user opted into it and it still describes the canvas,
+ * otherwise the detected shapes.
+ *
+ * Runs `ensureAnalyzed` first because that can re-run detection (if the canvas
+ * changed), which is exactly what makes an AI result stale — so the check has
+ * to come after it. `aiWasStale` lets the caller say why the AI version was
+ * not used instead of silently exporting something else.
+ */
+async function resolveDrawioSource(): Promise<DrawioSource> {
+  const hadAiResult = useStore.getState().aiFormat !== null;
+
+  await ensureAnalyzed();
+
+  const state = useStore.getState();
+  const structure = state.useAiFormat ? currentAiStructure(state) : null;
+  if (structure) return { kind: 'ai', structure };
+  return { kind: 'detected', aiWasStale: state.useAiFormat && hadAiResult };
+}
+
+/** The .drawio XML the export would write, and where it came from. */
+export async function generateDrawioXml(
+  filename = 'preview'
+): Promise<{ xml: string; source: DrawioSource }> {
+  const source = await resolveDrawioSource();
+  const options = exportOptions(filename);
+  const xml =
+    source.kind === 'ai'
+      ? await api.generateDrawioFromStructure(source.structure, options)
+      : await api.generateDrawio(options);
+  return { xml, source };
+}
+
+const STALE_AI_NOTE =
+  'The canvas changed after the last AI Format, so the detected shapes were ' +
+  'used. Run 🤖 Format again to export the AI version.';
 
 export async function exportDrawio(): Promise<void> {
   const { strokes } = useStore.getState();
@@ -38,10 +83,16 @@ export async function exportDrawio(): Promise<void> {
 
     // Ensure the backend holds shapes matching the canvas. Already-analyzed
     // canvases are not re-detected, so label corrections survive the export.
-    await ensureAnalyzed();
-    await api.exportDrawioFile(filePath, exportOptions());
-
-    alert(`Exported to ${filePath}`);
+    const source = await resolveDrawioSource();
+    if (source.kind === 'ai') {
+      await api.exportDrawioStructureFile(filePath, source.structure, exportOptions());
+      alert(`Exported the AI-formatted diagram to ${filePath}`);
+    } else {
+      await api.exportDrawioFile(filePath, exportOptions());
+      alert(
+        `Exported to ${filePath}` + (source.aiWasStale ? `\n\n${STALE_AI_NOTE}` : '')
+      );
+    }
   } catch (error) {
     console.error('Export failed:', error);
     alert(`Export failed: ${error}`);
@@ -53,13 +104,18 @@ export async function exportDrawio(): Promise<void> {
  * they get the straightened geometry, otherwise the freehand strokes.
  */
 function exportSource(): ExportSource {
-  const { strokes, textAnnotations, theme, cleanupView, processingResult } = useStore.getState();
+  const state = useStore.getState();
+  const { strokes, textAnnotations, theme, cleanupView, aiLayoutView, processingResult } = state;
   const shapes = processingResult?.shapes ?? [];
+  const aiStructure = aiLayoutView ? currentAiStructure(state) : null;
 
   return {
     strokes,
     textAnnotations,
     cleanShapes: cleanupView && shapes.length > 0 ? shapes : null,
+    aiLayout: aiStructure
+      ? buildAiLayout(aiStructure, processingResult?.text_regions ?? [], textAnnotations)
+      : null,
     theme,
   };
 }

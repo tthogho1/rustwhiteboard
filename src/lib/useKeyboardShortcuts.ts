@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { useStore, type Tool } from '../store';
+import { currentAiStructure, useStore, type Tool } from '../store';
 import { exportDrawio, saveBackup } from './actions';
 
 interface ShortcutHandlers {
@@ -131,6 +131,12 @@ export function useKeyboardShortcuts({ onTogglePreview }: ShortcutHandlers) {
           e.preventDefault();
           state.setCleanupView(!state.cleanupView);
           return;
+        case 'a':
+        case 'A':
+          if (!currentAiStructure(state)) return;
+          e.preventDefault();
+          state.setAiLayoutView(!state.aiLayoutView);
+          return;
         default:
       }
     };
@@ -154,5 +160,6 @@ export const SHORTCUT_HELP: { keys: string; action: string }[] = [
   { keys: 'G', action: 'Toggle grid' },
   { keys: 'O', action: 'Detection overlay' },
   { keys: 'C', action: 'Clean-up view' },
+  { keys: 'A', action: 'AI layout view (after 🤖 Format)' },
   { keys: 'Ctrl+P', action: 'Toggle preview' },
 ];
