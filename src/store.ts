@@ -180,6 +180,11 @@ interface StoreState {
   selectedIds: string[];
   /** Detected shape picked on the detection overlay, for correcting it. */
   selectedShapeId: string | null;
+  /** Strokes and annotations copied with Ctrl+C / Ctrl+X, at their positions
+   *  when copied. In memory only — never persisted, never part of history. */
+  clipboard: CanvasSnapshot | null;
+  /** Pastes since the last copy, so each paste lands a step further away. */
+  pasteCount: number;
 
   // View state
   zoom: number;
@@ -264,6 +269,12 @@ interface StoreState {
   moveSelected: (dx: number, dy: number) => void;
   deleteSelected: () => void;
   duplicateSelected: () => void;
+  /** Put the selection on the in-app clipboard. */
+  copySelected: () => void;
+  /** Copy the selection, then delete it (one undo step). */
+  cutSelected: () => void;
+  /** Add a fresh copy of the clipboard, offset, and select it (one undo step). */
+  paste: () => void;
   restyleSelected: (style: { color?: string; width?: number }) => void;
   setSelectedShapeId: (id: string | null) => void;
 
@@ -288,6 +299,36 @@ const generateId = () => Math.random().toString(36).substring(2, 15);
 /** Canvas-space offset applied to duplicated strokes so the copy is visible. */
 const DUPLICATE_OFFSET = 16;
 
+/** The selected strokes and annotations, as they are now. */
+function pickSelected(
+  strokes: Stroke[],
+  textAnnotations: TextAnnotation[],
+  selectedIds: string[]
+): CanvasSnapshot {
+  const selected = new Set(selectedIds);
+  return {
+    strokes: strokes.filter(s => selected.has(s.id)),
+    textAnnotations: textAnnotations.filter(a => selected.has(a.id)),
+  };
+}
+
+/** Copies of `items` with fresh ids, shifted by `offset` in canvas space. */
+function cloneWithOffset(items: CanvasSnapshot, offset: number): CanvasSnapshot {
+  return {
+    strokes: items.strokes.map(stroke => ({
+      ...stroke,
+      id: generateId(),
+      points: stroke.points.map(p => ({ ...p, x: p.x + offset, y: p.y + offset })),
+    })),
+    textAnnotations: items.textAnnotations.map(annotation => ({
+      ...annotation,
+      id: generateId(),
+      x: annotation.x + offset,
+      y: annotation.y + offset,
+    })),
+  };
+}
+
 const restored = loadAutosavedCanvas();
 
 export const useStore = create<StoreState>()(
@@ -305,6 +346,8 @@ export const useStore = create<StoreState>()(
       fontSize: 16,
       selectedIds: [],
       selectedShapeId: null,
+      clipboard: null,
+      pasteCount: 0,
       zoom: 1,
       panX: 0,
       panY: 0,
@@ -573,32 +616,55 @@ export const useStore = create<StoreState>()(
         const { strokes, textAnnotations, selectedIds } = get();
         if (selectedIds.length === 0) return;
 
-        const selected = new Set(selectedIds);
-        const strokeCopies = strokes
-          .filter(s => selected.has(s.id))
-          .map(stroke => ({
-            ...stroke,
-            id: generateId(),
-            points: stroke.points.map(p => ({
-              ...p,
-              x: p.x + DUPLICATE_OFFSET,
-              y: p.y + DUPLICATE_OFFSET,
-            })),
-          }));
-        const textCopies = textAnnotations
-          .filter(a => selected.has(a.id))
-          .map(annotation => ({
-            ...annotation,
-            id: generateId(),
-            x: annotation.x + DUPLICATE_OFFSET,
-            y: annotation.y + DUPLICATE_OFFSET,
-          }));
+        const copies = cloneWithOffset(
+          pickSelected(strokes, textAnnotations, selectedIds),
+          DUPLICATE_OFFSET
+        );
+        const strokeCopies = copies.strokes;
+        const textCopies = copies.textAnnotations;
 
         set({
           strokes: [...strokes, ...strokeCopies],
           textAnnotations: [...textAnnotations, ...textCopies],
           // Leave the copies selected so they can be dragged straight away.
           selectedIds: [...strokeCopies.map(s => s.id), ...textCopies.map(a => a.id)],
+          isAnalysisStale: true,
+        });
+        get().saveHistory();
+      },
+
+      copySelected: () => {
+        const { strokes, textAnnotations, selectedIds } = get();
+        if (selectedIds.length === 0) return;
+        set({ clipboard: pickSelected(strokes, textAnnotations, selectedIds), pasteCount: 0 });
+      },
+
+      cutSelected: () => {
+        if (get().selectedIds.length === 0) return;
+        get().copySelected();
+        get().deleteSelected();
+      },
+
+      paste: () => {
+        const { clipboard, pasteCount, strokes, textAnnotations } = get();
+        if (!clipboard) return;
+        if (clipboard.strokes.length === 0 && clipboard.textAnnotations.length === 0) return;
+
+        // Each paste steps one offset further from the copied position, so
+        // repeated pastes fan out instead of stacking on top of each other.
+        const next = pasteCount + 1;
+        const copies = cloneWithOffset(clipboard, DUPLICATE_OFFSET * next);
+        set({
+          // Pasted items are selected, which only means something with the
+          // select tool (setTool clears the selection for every other tool).
+          tool: 'select',
+          strokes: [...strokes, ...copies.strokes],
+          textAnnotations: [...textAnnotations, ...copies.textAnnotations],
+          selectedIds: [
+            ...copies.strokes.map(s => s.id),
+            ...copies.textAnnotations.map(a => a.id),
+          ],
+          pasteCount: next,
           isAnalysisStale: true,
         });
         get().saveHistory();

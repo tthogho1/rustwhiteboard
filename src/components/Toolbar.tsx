@@ -46,6 +46,10 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     selectedIds,
     deleteSelected,
     duplicateSelected,
+    copySelected,
+    cutSelected,
+    paste,
+    clipboard,
     restyleSelected,
     clearSelection,
     undo,
@@ -243,6 +247,30 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
               title="Duplicate selection (Ctrl+D)"
             >
               ⧉
+            </button>
+            <button
+              className="toolbar-btn"
+              onClick={copySelected}
+              disabled={selectedIds.length === 0}
+              title="Copy selection (Ctrl+C)"
+            >
+              📑
+            </button>
+            <button
+              className="toolbar-btn"
+              onClick={cutSelected}
+              disabled={selectedIds.length === 0}
+              title="Cut selection (Ctrl+X)"
+            >
+              ✂️
+            </button>
+            <button
+              className="toolbar-btn"
+              onClick={paste}
+              disabled={!clipboard}
+              title="Paste (Ctrl+V)"
+            >
+              📋
             </button>
             <button
               className="toolbar-btn"

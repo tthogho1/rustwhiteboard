@@ -94,7 +94,7 @@ export function StatusBar() {
       <div className="status-section right">
         <span className="status-item hint">
           {tool === 'select'
-            ? 'Drag: rubber-band | Shift+click: add | Delete: remove | Ctrl+D: duplicate'
+            ? 'Drag: rubber-band | Shift+click: add | Delete: remove | Ctrl+C/X/V: copy/cut/paste'
             : 'Ctrl+Scroll: Zoom | Middle-click: Pan | Ctrl+Z: Undo | ⌨️ for all shortcuts'}
         </span>
       </div>
