@@ -7,6 +7,7 @@ export function StatusBar() {
     panX,
     panY,
     tool,
+    snapShapes,
     selectedIds,
     textAnnotations,
     isProcessing,
@@ -94,7 +95,9 @@ export function StatusBar() {
       <div className="status-section right">
         <span className="status-item hint">
           {tool === 'select'
-            ? 'Drag: rubber-band | Shift+click: add | Delete: remove | Ctrl+D: duplicate'
+            ? 'Drag: rubber-band | Shift+click: add | Delete: remove | Ctrl+C/X/V: copy/cut/paste'
+            : tool === 'pen' && snapShapes
+            ? 'Hold still at the end of a stroke to straighten it | S: toggle | Ctrl+Z: Undo'
             : 'Ctrl+Scroll: Zoom | Middle-click: Pan | Ctrl+Z: Undo | ⌨️ for all shortcuts'}
         </span>
       </div>

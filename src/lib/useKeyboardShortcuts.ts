@@ -58,6 +58,21 @@ export function useKeyboardShortcuts({ onTogglePreview }: ShortcutHandlers) {
             e.preventDefault();
             state.duplicateSelected();
             return;
+          case 'c':
+            if (state.selectedIds.length === 0) return;
+            e.preventDefault();
+            state.copySelected();
+            return;
+          case 'x':
+            if (state.selectedIds.length === 0) return;
+            e.preventDefault();
+            state.cutSelected();
+            return;
+          case 'v':
+            if (!state.clipboard) return;
+            e.preventDefault();
+            state.paste();
+            return;
           case 'p':
             e.preventDefault();
             togglePreviewRef.current();
@@ -114,6 +129,11 @@ export function useKeyboardShortcuts({ onTogglePreview }: ShortcutHandlers) {
             state.clearSelection();
           }
           return;
+        case 's':
+        case 'S':
+          e.preventDefault();
+          state.setSnapShapes(!state.snapShapes);
+          return;
         case 'g':
         case 'G':
           e.preventDefault();
@@ -151,12 +171,14 @@ export const SHORTCUT_HELP: { keys: string; action: string }[] = [
   { keys: 'P / E / T / V / H', action: 'Pen / Eraser / Text / Select / Pan' },
   { keys: 'Ctrl+Z, Ctrl+Shift+Z', action: 'Undo / Redo' },
   { keys: 'Ctrl+A', action: 'Select all' },
+  { keys: 'Ctrl+C / Ctrl+X / Ctrl+V', action: 'Copy / Cut / Paste' },
   { keys: 'Ctrl+D', action: 'Duplicate selection' },
   { keys: 'Delete', action: 'Delete selection' },
   { keys: 'Esc', action: 'Clear selection' },
   { keys: 'Ctrl+E', action: 'Export .drawio' },
   { keys: 'Ctrl+S', action: 'Save backup' },
   { keys: 'Ctrl+0 / Ctrl +/-', action: 'Reset view / Zoom' },
+  { keys: 'S', action: 'Straighten shapes on hold (pen)' },
   { keys: 'G', action: 'Toggle grid' },
   { keys: 'O', action: 'Detection overlay' },
   { keys: 'C', action: 'Clean-up view' },

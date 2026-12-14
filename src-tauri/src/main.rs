@@ -11,6 +11,7 @@ mod import;
 mod llm;
 mod ocr;
 mod shapes;
+mod straighten;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -380,6 +381,24 @@ async fn sync_text_annotations(
     Ok(current.len())
 }
 
+/// Straighten one stroke the moment it is drawn (pen held still at its end).
+///
+/// Stateless: it neither reads nor writes `AppState`, so the canvas can call it
+/// while the user is mid-gesture. Returns `None` when the stroke is not a
+/// confident, straightenable shape and should stay as drawn. `async` so Tauri
+/// runs it off the main thread and a long stroke never stalls the UI.
+#[tauri::command]
+async fn straighten_stroke(stroke: Stroke) -> Option<straighten::Straightened> {
+    let result = straighten::straighten(&stroke);
+    if let Some(r) = &result {
+        println!(
+            "[STROKE] straighten_stroke: {} -> {:?} ({:.2}), {} points",
+            stroke.id, r.shape_type, r.confidence, r.points.len()
+        );
+    }
+    result
+}
+
 /// Correct the type of an already-detected shape.
 ///
 /// Detection is never going to be perfect on freehand input, so the preview
@@ -726,6 +745,7 @@ fn main() {
             sync_text_annotations,
             update_shape_type,
             delete_shape,
+            straighten_stroke,
             generate_drawio,
             export_drawio_file,
             generate_drawio_from_structure,

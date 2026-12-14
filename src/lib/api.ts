@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { open, save, message as showDialog, ask } from '@tauri-apps/plugin-dialog';
 import type {
+  Point,
   Stroke,
   ProcessingResult,
   TextRegion,
@@ -19,6 +20,13 @@ export interface CanvasData {
 /** Mirrors the Rust `Backup` struct. v1 files load with an empty text list. */
 export interface Backup extends CanvasData {
   version: number;
+}
+
+/** Mirrors the Rust `straighten::Straightened`: a stroke's clean outline. */
+export interface Straightened {
+  shape_type: ShapeType;
+  confidence: number;
+  points: Point[];
 }
 
 /** Mirrors the Rust `ImageFrame`: where an off-screen render sits in canvas space. */
@@ -111,6 +119,14 @@ export const api = {
   /** Override a misdetected shape's classification. Returns all shapes. */
   async updateShapeType(shapeId: string, shapeType: ShapeType): Promise<DetectedShape[]> {
     return safeInvoke('update_shape_type', { shapeId, shapeType });
+  },
+
+  /**
+   * Classify one stroke on its own and return its clean outline, or null when
+   * it is not a confident shape. Stateless — touches nothing in AppState.
+   */
+  async straightenStroke(stroke: Stroke): Promise<Straightened | null> {
+    return safeInvoke('straighten_stroke', { stroke });
   },
 
   /** Drop a spurious detection so it stays out of the export. Returns all shapes. */

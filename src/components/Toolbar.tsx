@@ -25,6 +25,8 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     penColor,
     setPenColor,
     penWidth,
+    snapShapes,
+    setSnapShapes,
     setPenWidth,
     zoom,
     setZoom,
@@ -46,6 +48,10 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     selectedIds,
     deleteSelected,
     duplicateSelected,
+    copySelected,
+    cutSelected,
+    paste,
+    clipboard,
     restyleSelected,
     clearSelection,
     undo,
@@ -246,6 +252,30 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
             </button>
             <button
               className="toolbar-btn"
+              onClick={copySelected}
+              disabled={selectedIds.length === 0}
+              title="Copy selection (Ctrl+C)"
+            >
+              📑
+            </button>
+            <button
+              className="toolbar-btn"
+              onClick={cutSelected}
+              disabled={selectedIds.length === 0}
+              title="Cut selection (Ctrl+X)"
+            >
+              ✂️
+            </button>
+            <button
+              className="toolbar-btn"
+              onClick={paste}
+              disabled={!clipboard}
+              title="Paste (Ctrl+V)"
+            >
+              📋
+            </button>
+            <button
+              className="toolbar-btn"
               onClick={handleApplyStyleToSelection}
               disabled={selectedIds.length === 0}
               title="Apply the current color and width to the selection"
@@ -321,6 +351,15 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
             className="width-slider"
           />
           <span className="width-value">{penWidth}px</span>
+          {tool === 'pen' && (
+            <button
+              className={`toolbar-btn ${snapShapes ? 'active' : ''}`}
+              onClick={() => setSnapShapes(!snapShapes)}
+              title="Straighten shapes: hold the pen still at the end of a stroke to snap it to a clean box, circle, line or arrow (S)"
+            >
+              📐
+            </button>
+          )}
         </div>
       )}
 

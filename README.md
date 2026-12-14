@@ -105,6 +105,8 @@ cargo test  --manifest-path src-tauri/Cargo.toml --features openai
 |---|---|
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` | Redo |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste the selection |
+| `S` | Toggle straighten-on-hold (pen): hold still at the end of a stroke to snap it to a clean shape |
 | `Ctrl + Mouse Wheel` | Zoom |
 | Middle mouse drag | Pan |
 
