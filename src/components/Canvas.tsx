@@ -26,6 +26,7 @@ import {
 import { createTextAnnotation } from '../lib/text';
 import { TextEditor } from './TextEditor';
 import { ShapeInspector } from './ShapeInspector';
+import { useStraightenOnHold } from '../lib/useStraightenOnHold';
 
 const GRID_SIZE = 20;
 /** Screen-pixel slack around a stroke that still counts as a click on it. */
@@ -55,6 +56,7 @@ export function Canvas() {
   const dragState = useRef<DragState | null>(null);
   const [marquee, setMarquee] = useState<Rect | null>(null);
   const [isDraggingSelection, setIsDraggingSelection] = useState(false);
+  const straighten = useStraightenOnHold();
 
   const {
     strokes,
@@ -412,16 +414,23 @@ export function Canvas() {
       }
 
       if (tool === 'pen' || tool === 'eraser') {
+        // The previous stroke is still waiting on its straighten answer:
+        // commit it as drawn rather than let the new stroke replace it.
+        if (straighten.isPending()) endStroke();
+
         const point = screenToCanvas(e.clientX, e.clientY);
         point.pressure = e.pressure;
         setIsDrawing(true);
         startStroke(point);
+        if (tool === 'pen') straighten.begin(e.clientX, e.clientY);
       }
     },
     [
       tool,
       screenToCanvas,
       startStroke,
+      endStroke,
+      straighten,
       beginSelectGesture,
       showDetection,
       processingResult,
@@ -480,6 +489,8 @@ export function Canvas() {
       }
 
       if (isDrawing && (tool === 'pen' || tool === 'eraser')) {
+        // Once straightened, the stroke holds its clean shape until the pen lifts.
+        if (tool === 'pen' && straighten.move(e.clientX, e.clientY)) return;
         const point = screenToCanvas(e.clientX, e.clientY);
         point.pressure = e.pressure;
         continueStroke(point);
@@ -494,6 +505,7 @@ export function Canvas() {
       setPan,
       screenToCanvas,
       continueStroke,
+      straighten,
       moveSelected,
       moveTextAnnotation,
     ]
@@ -543,13 +555,14 @@ export function Canvas() {
 
       if (isDrawing) {
         setIsDrawing(false);
-        endStroke();
+        straighten.finish(endStroke);
       }
     },
     [
       isPanning,
       isDrawing,
       endStroke,
+      straighten,
       strokes,
       textAnnotations,
       setSelection,

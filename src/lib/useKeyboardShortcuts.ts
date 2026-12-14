@@ -129,6 +129,11 @@ export function useKeyboardShortcuts({ onTogglePreview }: ShortcutHandlers) {
             state.clearSelection();
           }
           return;
+        case 's':
+        case 'S':
+          e.preventDefault();
+          state.setSnapShapes(!state.snapShapes);
+          return;
         case 'g':
         case 'G':
           e.preventDefault();
@@ -173,6 +178,7 @@ export const SHORTCUT_HELP: { keys: string; action: string }[] = [
   { keys: 'Ctrl+E', action: 'Export .drawio' },
   { keys: 'Ctrl+S', action: 'Save backup' },
   { keys: 'Ctrl+0 / Ctrl +/-', action: 'Reset view / Zoom' },
+  { keys: 'S', action: 'Straighten shapes on hold (pen)' },
   { keys: 'G', action: 'Toggle grid' },
   { keys: 'O', action: 'Detection overlay' },
   { keys: 'C', action: 'Clean-up view' },

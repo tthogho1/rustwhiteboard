@@ -25,6 +25,8 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
     penColor,
     setPenColor,
     penWidth,
+    snapShapes,
+    setSnapShapes,
     setPenWidth,
     zoom,
     setZoom,
@@ -349,6 +351,15 @@ export function Toolbar({ onTogglePreview }: ToolbarProps) {
             className="width-slider"
           />
           <span className="width-value">{penWidth}px</span>
+          {tool === 'pen' && (
+            <button
+              className={`toolbar-btn ${snapShapes ? 'active' : ''}`}
+              onClick={() => setSnapShapes(!snapShapes)}
+              title="Straighten shapes: hold the pen still at the end of a stroke to snap it to a clean box, circle, line or arrow (S)"
+            >
+              📐
+            </button>
+          )}
         </div>
       )}
 

@@ -111,6 +111,16 @@ pub fn detect_shapes(strokes: &[Stroke]) -> Vec<DetectedShape> {
     merge_shapes(shapes, compound_shapes)
 }
 
+/// Classify one stroke on its own: no compound merging, no state. Used to
+/// straighten a stroke while it is drawn (see `straighten.rs`).
+pub(crate) fn detect_single_shape(stroke: &Stroke) -> Option<DetectedShape> {
+    let params = DetectionParams::default();
+    if stroke.points.len() < params.min_points {
+        return None;
+    }
+    detect_shape_from_stroke(stroke, &params)
+}
+
 /// Smooth a stroke using a moving average to reduce freehand jitter.
 /// Runs `passes` times; 2 passes works well for typical freehand noise.
 fn smooth_stroke(points: &[Point], window: usize, passes: usize) -> Vec<Point> {
@@ -338,8 +348,11 @@ fn count_sharp_corners(points: &[Point], angle_threshold_deg: f64) -> usize {
         return 0;
     }
     let threshold = angle_threshold_deg.to_radians();
-    // Adaptive look-ahead window: ~5% of total points, at least 2
-    let window = (points.len() / 20).max(2);
+    // Adaptive look-ahead window: ~5% of total points, at least 2. On a short
+    // (already simplified) polyline every point is a corner candidate, and a
+    // window of 2 would leave only the middle one checkable — a clean box
+    // simplified to 5 points would count a single corner and read as a circle.
+    let window = if points.len() < 10 { 1 } else { (points.len() / 20).max(2) };
     let mut count = 0;
     let mut i = window;
     while i < points.len().saturating_sub(window) {
@@ -704,7 +717,8 @@ fn calculate_straightness(points: &[Point]) -> f64 {
 
 /// Detect arrow head at the end of a stroke
 fn detect_arrow_head(points: &[Point], angle_tolerance: f64) -> Option<ArrowHead> {
-    if points.len() < 5 {
+    // These are simplified points: a clean arrow (shaft + barbs) is only 3-4.
+    if points.len() < 3 {
         return None;
     }
 

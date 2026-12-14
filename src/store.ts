@@ -172,6 +172,9 @@ interface StoreState {
   penColor: string;
   penWidth: number;
   eraserWidth: number;
+  /** Straighten a pen stroke into a clean shape when the pen is held still
+   *  at its end (see `straighten_stroke`). */
+  snapShapes: boolean;
   fontSize: number;
 
   // Selection state (select tool)
@@ -226,6 +229,7 @@ interface StoreState {
   setPenColor: (color: string) => void;
   setPenWidth: (width: number) => void;
   setEraserWidth: (width: number) => void;
+  setSnapShapes: (snap: boolean) => void;
   setZoom: (zoom: number) => void;
   setPan: (x: number, y: number) => void;
   setTheme: (theme: Theme) => void;
@@ -238,6 +242,8 @@ interface StoreState {
   // Stroke actions
   startStroke: (point: Point) => void;
   continueStroke: (point: Point) => void;
+  /** Swap the in-progress stroke's points for straightened ones. */
+  setCurrentStrokePoints: (points: Point[]) => void;
   endStroke: () => void;
   addStroke: (stroke: Stroke) => void;
   removeStroke: (id: string) => void;
@@ -343,6 +349,7 @@ export const useStore = create<StoreState>()(
       penColor: '#000000',
       penWidth: 3,
       eraserWidth: 20,
+      snapShapes: true,
       fontSize: 16,
       selectedIds: [],
       selectedShapeId: null,
@@ -375,6 +382,7 @@ export const useStore = create<StoreState>()(
       setPenColor: color => set({ penColor: color }),
       setPenWidth: width => set({ penWidth: width }),
       setEraserWidth: width => set({ eraserWidth: width }),
+      setSnapShapes: snap => set({ snapShapes: snap }),
       setZoom: zoom => set({ zoom: Math.max(0.1, Math.min(5, zoom)) }),
       setPan: (x, y) => set({ panX: x, panY: y }),
       setTheme: theme => set({ theme }),
@@ -414,6 +422,11 @@ export const useStore = create<StoreState>()(
             },
           });
         }
+      },
+
+      setCurrentStrokePoints: points => {
+        const { currentStroke } = get();
+        if (currentStroke) set({ currentStroke: { ...currentStroke, points } });
       },
 
       endStroke: () => {
@@ -752,6 +765,7 @@ export const useStore = create<StoreState>()(
         penColor: state.penColor,
         penWidth: state.penWidth,
         showGrid: state.showGrid,
+        snapShapes: state.snapShapes,
         // readHandwriting is deliberately not persisted: it needs the OpenAI
         // key, which lives in memory only, so after a restart it would just
         // fail on every Analyze.
