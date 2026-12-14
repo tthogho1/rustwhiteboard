@@ -385,9 +385,10 @@ async fn sync_text_annotations(
 ///
 /// Stateless: it neither reads nor writes `AppState`, so the canvas can call it
 /// while the user is mid-gesture. Returns `None` when the stroke is not a
-/// confident, straightenable shape and should stay as drawn.
+/// confident, straightenable shape and should stay as drawn. `async` so Tauri
+/// runs it off the main thread and a long stroke never stalls the UI.
 #[tauri::command]
-fn straighten_stroke(stroke: Stroke) -> Option<straighten::Straightened> {
+async fn straighten_stroke(stroke: Stroke) -> Option<straighten::Straightened> {
     let result = straighten::straighten(&stroke);
     if let Some(r) = &result {
         println!(
