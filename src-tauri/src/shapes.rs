@@ -221,7 +221,8 @@ fn detect_shape_from_stroke(stroke: &Stroke, params: &DetectionParams) -> Option
     // Circularity and ellipticality are measured over the simplified corner
     // points, where a box's or triangle's equidistant corners also look
     // round; a closed curve must also cover the area a curve does.
-    let curve_fill = (CURVE_FILL_RANGE.0..=CURVE_FILL_RANGE.1).contains(&fill);
+    // Half-open, so a fill of exactly RECTANGLE_MIN_FILL is a box, never both.
+    let curve_fill = (CURVE_FILL_RANGE.0..CURVE_FILL_RANGE.1).contains(&fill);
 
     println!("[SHAPE] Stroke {} raw→{} simplified, bounds: ({:.0}, {:.0}, {:.0}x{:.0})",
         raw_points.len(), points.len(), bounds.x, bounds.y, bounds.width, bounds.height);
@@ -645,8 +646,10 @@ fn fill_ratio(points: &[Point], bounds: &ShapeBounds) -> f64 {
 const RECTANGLE_MIN_FILL: f64 = 0.85;
 
 /// Fill ratios a closed circle or ellipse can have: π/4 ≈ 0.79 when clean,
-/// with room for freehand wobble. Above it is a box, below it a polygon.
-const CURVE_FILL_RANGE: (f64, f64) = (0.68, 0.85);
+/// with room for freehand wobble. Above it is a box, below it a polygon. The
+/// upper bound is exclusive and equal to `RECTANGLE_MIN_FILL`, so the two
+/// ranges meet without overlapping.
+const CURVE_FILL_RANGE: (f64, f64) = (0.68, RECTANGLE_MIN_FILL);
 
 /// Fill ratios (polygon area / bounding-box area) a diamond can have. A clean
 /// diamond fills exactly half its box; a rectangle fills it (~1.0) and a circle
