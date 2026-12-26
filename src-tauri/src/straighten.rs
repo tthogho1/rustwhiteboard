@@ -245,6 +245,18 @@ mod tests {
     }
 
     #[test]
+    fn test_diamond_round_trips() {
+        let drawn = wobbly(&[(100.0, 0.0), (200.0, 80.0), (100.0, 160.0), (0.0, 80.0), (100.0, 0.0)]);
+        assert_round_trips(&drawn, ShapeType::Diamond);
+    }
+
+    #[test]
+    fn test_triangle_round_trips() {
+        let drawn = wobbly(&[(100.0, 0.0), (200.0, 160.0), (0.0, 160.0), (100.0, 0.0)]);
+        assert_round_trips(&drawn, ShapeType::Triangle);
+    }
+
+    #[test]
     fn test_line_straightens_between_its_endpoints() {
         let drawn = wobbly(&[(10.0, 10.0), (210.0, 60.0)]);
         let result = assert_round_trips(&drawn, ShapeType::Line);
