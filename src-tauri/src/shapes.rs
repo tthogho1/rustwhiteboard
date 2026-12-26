@@ -202,7 +202,7 @@ fn detect_shape_from_stroke(stroke: &Stroke, params: &DetectionParams) -> Option
     // A true circle has 0–1 sharp corners; a freehand square typically has 3–4.
     // Threshold raised to 70°: a circle simplified to ~5-6 segments has ~60° corners,
     // while a rectangle has ~90° corners — 70° cleanly separates them.
-    let sharp_corners = count_sharp_corners(points, 70.0);
+    let sharp_corners = count_sharp_corners(points, 70.0, is_closed);
     let adjusted_circularity = if sharp_corners >= 3 {
         // Strong corner evidence → suppress circularity significantly
         circularity * (1.0 - (sharp_corners as f64 - 2.0) * 0.25).max(0.0)
@@ -215,10 +215,18 @@ fn detect_shape_from_stroke(stroke: &Stroke, params: &DetectionParams) -> Option
     // Compute ellipticality (PCA-based axis fit)
     let ellipticality = calculate_ellipticality(points, &center);
 
+    // How much of its bounding box the outline covers: ~1.0 for a rectangle,
+    // ~0.79 for a circle, ~0.5 for a diamond or triangle.
+    let fill = fill_ratio(points, &bounds);
+    // Circularity and ellipticality are measured over the simplified corner
+    // points, where a box's or triangle's equidistant corners also look
+    // round; a closed curve must also cover the area a curve does.
+    let curve_fill = (CURVE_FILL_RANGE.0..=CURVE_FILL_RANGE.1).contains(&fill);
+
     println!("[SHAPE] Stroke {} raw→{} simplified, bounds: ({:.0}, {:.0}, {:.0}x{:.0})",
         raw_points.len(), points.len(), bounds.x, bounds.y, bounds.width, bounds.height);
-    println!("[SHAPE] Metrics: closed={}, circularity={:.2}, adjusted_circularity={:.2} (sharp_corners={}), ellipticality={:.2}, rectangularity={:.2}, straightness={:.2}",
-        is_closed, circularity, adjusted_circularity, sharp_corners, ellipticality, rectangularity, straightness);
+    println!("[SHAPE] Metrics: closed={}, circularity={:.2}, adjusted_circularity={:.2} (sharp_corners={}), ellipticality={:.2}, rectangularity={:.2}, straightness={:.2}, fill={:.2}",
+        is_closed, circularity, adjusted_circularity, sharp_corners, ellipticality, rectangularity, straightness, fill);
     println!("[SHAPE] Line check: !is_closed={}, straightness({:.2}) > threshold({:.2}) = {}",
         !is_closed, straightness, params.line_straightness_threshold,
         straightness > params.line_straightness_threshold);
@@ -232,24 +240,28 @@ fn detect_shape_from_stroke(stroke: &Stroke, params: &DetectionParams) -> Option
             } else {
                 (ShapeType::Line, straightness)
             }
-        } else if adjusted_circularity > params.circularity_threshold && (is_closed || adjusted_circularity > 0.8) {
+        } else if let Some(score) = if is_closed { diamond_score(points, &bounds) } else { None } {
+            // Before the circle test: a diamond's corners sit at similar
+            // distances from its centre, so circularity alone reads it as round.
+            println!("[SHAPE] → Detected as DIAMOND (score={:.2})", score);
+            (ShapeType::Diamond, score)
+        } else if adjusted_circularity > params.circularity_threshold
+            && ((is_closed && curve_fill) || (!is_closed && adjusted_circularity > 0.8))
+        {
             println!("[SHAPE] → Detected as CIRCLE (high adjusted_circularity={:.2}, sharp_corners={})", adjusted_circularity, sharp_corners);
             // 円形度が高ければ円として判定（ダイヤモンドより優先）
             (ShapeType::Circle, adjusted_circularity)
-        } else if ellipticality > params.ellipse_threshold && is_closed && sharp_corners <= 1 {
+        } else if ellipticality > params.ellipse_threshold && is_closed && curve_fill {
+            // No corner limit: a wide ellipse's tight ends (and the kink where
+            // the stroke closes) count as corners. The fill ratio is what
+            // tells it from a box or a polygon.
             println!("[SHAPE] → Detected as ELLIPSE (ellipticality={:.2})", ellipticality);
             // 楕円: 円形度は低いが楕円フィットが高く、コーナーが少ない
             (ShapeType::Ellipse, ellipticality)
-        } else if rectangularity > params.rectangularity_threshold && is_closed {
-            println!("[SHAPE] → Detected as RECTANGLE or DIAMOND (closed with high rectangularity)");
-            // 閉じたストロークで矩形スコアが高い場合
-            // ダイヤモンド判定は円形度が低い場合のみ（円をダイヤモンドと誤判定しないため）
-            let is_diamond = circularity < 0.5 && check_diamond(points, &center);
-            if is_diamond {
-                (ShapeType::Diamond, rectangularity * 0.95)
-            } else {
-                (ShapeType::Rectangle, rectangularity)
-            }
+        } else if rectangularity > params.rectangularity_threshold && is_closed && fill >= RECTANGLE_MIN_FILL {
+            println!("[SHAPE] → Detected as RECTANGLE (closed with high rectangularity)");
+            // 閉じたストロークで矩形スコアが高い場合（ダイヤモンドは上で判定済み）
+            (ShapeType::Rectangle, rectangularity)
         } else if is_closed {
             println!("[SHAPE] → Detected as TRIANGLE or FREEFORM (closed but not rect/circle)");
             // 閉じているが矩形でも円でもない場合
@@ -343,7 +355,10 @@ fn is_stroke_closed(points: &[Point], threshold: f64) -> bool {
 
 /// Count sharp corners (direction changes exceeding `angle_threshold_deg` degrees).
 /// Used to distinguish squares/rectangles from circles after smoothing.
-fn count_sharp_corners(points: &[Point], angle_threshold_deg: f64) -> usize {
+/// On a closed stroke the corner where it starts and ends is checked too —
+/// otherwise a box drawn from a corner (the usual way) counts only three, and
+/// its four equidistant corners then score as a circle.
+fn count_sharp_corners(points: &[Point], angle_threshold_deg: f64, closed: bool) -> usize {
     if points.len() < 3 {
         return 0;
     }
@@ -372,6 +387,31 @@ fn count_sharp_corners(points: &[Point], angle_threshold_deg: f64) -> usize {
             i += window; // skip ahead to avoid counting the same corner twice
         } else {
             i += 1;
+        }
+    }
+
+    if closed && points.len() >= 4 {
+        let first = &points[0];
+        // The stroke ends on or a pixel from its start, so the neighbours used
+        // for the turn are the nearest points a meaningful distance away —
+        // a tiny closing segment would give a direction that is pure noise.
+        let size = {
+            let b = calculate_bounds(points);
+            b.width.max(b.height)
+        };
+        let min_dist = (size * 0.05).max(1e-6);
+        let far = |p: &&Point| (p.x - first.x).hypot(p.y - first.y) > min_dist;
+        let (Some(prev), Some(next)) = (points.iter().rev().find(far), points.iter().find(far)) else {
+            return count;
+        };
+        let a1 = (first.y - prev.y).atan2(first.x - prev.x);
+        let a2 = (next.y - first.y).atan2(next.x - first.x);
+        let mut diff = (a2 - a1).abs();
+        if diff > PI {
+            diff = (2.0 * PI) - diff;
+        }
+        if diff > threshold {
+            count += 1;
         }
     }
     count
@@ -590,44 +630,80 @@ fn detect_corners(points: &[Point], bounds: &ShapeBounds) -> f64 {
 }
 
 /// Check if shape is a diamond (rhombus)
-fn check_diamond(points: &[Point], center: &(f64, f64)) -> bool {
-    // A diamond has points clustered at cardinal directions (corners), not distributed evenly like a circle
-    let mut cardinal_scores = [0.0; 4]; // top, right, bottom, left
-    let mut diagonal_scores = [0.0; 4]; // top-right, bottom-right, bottom-left, top-left
-    
-    for point in points {
-        let dx = point.x - center.0;
-        let dy = point.y - center.1;
-        let angle = dy.atan2(dx);
-        
-        // Check proximity to cardinal directions (diamond corners)
-        let cardinal_angles = [-PI / 2.0, 0.0, PI / 2.0, PI];
-        for (i, &target_angle) in cardinal_angles.iter().enumerate() {
-            let diff = (angle - target_angle).abs();
-            if diff < PI / 8.0 || (PI - diff).abs() < PI / 8.0 {
-                cardinal_scores[i] += 1.0;
-            }
-        }
-        
-        // Check proximity to diagonal directions (should be low for diamond)
-        let diagonal_angles = [-PI / 4.0, PI / 4.0, 3.0 * PI / 4.0, -3.0 * PI / 4.0];
-        for (i, &target_angle) in diagonal_angles.iter().enumerate() {
-            let diff = (angle - target_angle).abs();
-            if diff < PI / 8.0 || (PI - diff).abs() < PI / 8.0 {
-                diagonal_scores[i] += 1.0;
-            }
-        }
+/// Polygon area over bounding-box area, 0 for a degenerate box.
+fn fill_ratio(points: &[Point], bounds: &ShapeBounds) -> f64 {
+    let box_area = bounds.width * bounds.height;
+    if box_area == 0.0 {
+        return 0.0;
     }
+    calculate_convex_hull_area(points) / box_area
+}
 
-    let total_cardinal: f64 = cardinal_scores.iter().sum();
-    let total_diagonal: f64 = diagonal_scores.iter().sum();
-    
-    // Diamond should have significantly more points at cardinal directions than diagonals
-    // And should have points at all 4 cardinal directions
-    let has_all_cardinals = cardinal_scores.iter().all(|&s| s > 0.0);
-    let cardinal_dominant = total_cardinal > total_diagonal * 1.5;
-    
-    has_all_cardinals && cardinal_dominant
+/// A rectangle covers nearly all of its box. Below this a closed outline with
+/// a high rectangularity score is really an ellipse or a triangle
+/// (rectangularity only asks whether points lie near the box edges).
+const RECTANGLE_MIN_FILL: f64 = 0.85;
+
+/// Fill ratios a closed circle or ellipse can have: π/4 ≈ 0.79 when clean,
+/// with room for freehand wobble. Above it is a box, below it a polygon.
+const CURVE_FILL_RANGE: (f64, f64) = (0.68, 0.85);
+
+/// Fill ratios (polygon area / bounding-box area) a diamond can have. A clean
+/// diamond fills exactly half its box; a rectangle fills it (~1.0) and a circle
+/// or ellipse fills π/4 (~0.79), so the window stays clear of both.
+const DIAMOND_FILL_RANGE: (f64, f64) = (0.35, 0.68);
+
+/// How far (as a fraction of the side) a diamond's vertex may sit from the
+/// middle of the bounding-box side it touches.
+const DIAMOND_VERTEX_TOLERANCE: f64 = 0.25;
+
+/// How diamond-like a closed outline is, or `None` if it is not one: it must
+/// fill about half its bounding box *and* touch each side of the box near that
+/// side's midpoint — the fill ratio alone would also accept a triangle or a
+/// parallelogram, whose extremes sit at the corners.
+///
+/// Works on simplified and dense point lists alike. It replaces a
+/// `circularity < 0.5 && check_diamond` gate that never let a diamond through:
+/// measured over a polygon's corners, a diamond's circularity is high.
+fn diamond_score(points: &[Point], bounds: &ShapeBounds) -> Option<f64> {
+    if points.len() < 4 {
+        return None;
+    }
+    let fill = fill_ratio(points, bounds);
+    let (lo, hi) = DIAMOND_FILL_RANGE;
+    if fill < lo || fill > hi || !vertices_at_side_midpoints(points, bounds) {
+        return None;
+    }
+    // 1.0 at a perfect half, falling off towards the edges of the window.
+    Some((1.0 - (fill - 0.5).abs() * 2.0).clamp(0.6, 1.0))
+}
+
+/// True when the topmost, bottommost, leftmost and rightmost points each sit
+/// near the middle of their side of `bounds`, as a diamond's four vertices do.
+fn vertices_at_side_midpoints(points: &[Point], bounds: &ShapeBounds) -> bool {
+    let cx = bounds.x + bounds.width / 2.0;
+    let cy = bounds.y + bounds.height / 2.0;
+    let x_slack = bounds.width * DIAMOND_VERTEX_TOLERANCE;
+    let y_slack = bounds.height * DIAMOND_VERTEX_TOLERANCE;
+
+    let extreme = |key: fn(&Point) -> f64| {
+        points
+            .iter()
+            .min_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal))
+    };
+    let (Some(top), Some(bottom), Some(left), Some(right)) = (
+        extreme(|p| p.y),
+        extreme(|p| -p.y),
+        extreme(|p| p.x),
+        extreme(|p| -p.x),
+    ) else {
+        return false;
+    };
+
+    (top.x - cx).abs() <= x_slack
+        && (bottom.x - cx).abs() <= x_slack
+        && (left.y - cy).abs() <= y_slack
+        && (right.y - cy).abs() <= y_slack
 }
 
 /// Calculate triangle score
@@ -639,7 +715,13 @@ fn calculate_triangle_score(points: &[Point]) -> f64 {
         return 0.0;
     }
 
-    // Check if points roughly lie on triangle edges
+    // Check if points roughly lie on triangle edges. The slack scales with the
+    // shape: smoothing pulls a large triangle's closing point further off.
+    let size = {
+        let b = calculate_bounds(points);
+        b.width.max(b.height)
+    };
+    let tolerance = (size * 0.03).max(10.0);
     let mut on_edge_count = 0;
     for point in points {
         for i in 0..3 {
@@ -649,7 +731,7 @@ fn calculate_triangle_score(points: &[Point]) -> f64 {
                 &corners[i],
                 &corners[j],
             );
-            if dist < 10.0 {
+            if dist < tolerance {
                 on_edge_count += 1;
                 break;
             }
@@ -659,32 +741,53 @@ fn calculate_triangle_score(points: &[Point]) -> f64 {
     on_edge_count as f64 / points.len() as f64
 }
 
-/// Find prominent corners using angle changes
+/// Find the `count` sharpest corners of a **closed** outline (both callers
+/// pass one). The turn at every vertex counts, the start/end one included —
+/// a triangle drawn from a corner simplifies to four points (A, B, C, A), and
+/// looking at interior points only would find just two corners.
 fn find_prominent_corners(points: &[Point], count: usize) -> Vec<Point> {
-    if points.len() < 3 {
-        return points.to_vec();
+    let first = match points.first() {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    // Drop the closing points that land back on the start: their tiny last
+    // segment has a direction that is pure noise.
+    let size = {
+        let b = calculate_bounds(points);
+        b.width.max(b.height)
+    };
+    let min_dist = (size * 0.05).max(1e-6);
+    let mut end = points.len();
+    while end > 1 && (points[end - 1].x - first.x).hypot(points[end - 1].y - first.y) <= min_dist {
+        end -= 1;
+    }
+    let ring = &points[..end];
+    let n = ring.len();
+    if n < 3 {
+        return ring.to_vec();
     }
 
-    let mut angle_changes: Vec<(usize, f64)> = Vec::new();
-    
-    for i in 1..points.len() - 1 {
-        let prev = &points[i - 1];
-        let curr = &points[i];
-        let next = &points[i + 1];
-        
-        let angle1 = (curr.y - prev.y).atan2(curr.x - prev.x);
-        let angle2 = (next.y - curr.y).atan2(next.x - curr.x);
-        let change = (angle2 - angle1).abs();
-        
-        angle_changes.push((i, change));
-    }
+    let mut angle_changes: Vec<(usize, f64)> = (0..n)
+        .map(|i| {
+            let prev = &ring[(i + n - 1) % n];
+            let curr = &ring[i];
+            let next = &ring[(i + 1) % n];
+            let angle1 = (curr.y - prev.y).atan2(curr.x - prev.x);
+            let angle2 = (next.y - curr.y).atan2(next.x - curr.x);
+            let mut change = (angle2 - angle1).abs();
+            if change > PI {
+                change = 2.0 * PI - change;
+            }
+            (i, change)
+        })
+        .collect();
 
-    angle_changes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    
+    angle_changes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
     angle_changes
         .into_iter()
         .take(count)
-        .map(|(i, _)| points[i].clone())
+        .map(|(i, _)| ring[i].clone())
         .collect()
 }
 
@@ -971,7 +1074,7 @@ fn shape_from_chain(
     let (shape_type, confidence) = match (chain.len(), all_straight) {
         (3, true) => (ShapeType::Triangle, member_confidence * 0.95),
         (4, true) => {
-            if circularity < 0.5 && check_diamond(&points, &center) {
+            if diamond_score(&simplify_stroke(&points), &bounds).is_some() {
                 (ShapeType::Diamond, member_confidence * 0.9)
             } else {
                 (ShapeType::Rectangle, member_confidence * 0.95)
@@ -1250,6 +1353,180 @@ mod tests {
         let shapes = detect_shapes(&strokes);
 
         assert_eq!(shapes.len(), 2);
+    }
+
+    /// One closed pen stroke through `corners` (densified, with a small
+    /// deterministic wobble), as a user would draw the outline in one go.
+    fn outline_stroke(corners: &[(f64, f64)]) -> Stroke {
+        let mut points = Vec::new();
+        for pair in corners.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let steps = 30;
+            for i in 0..steps {
+                let t = i as f64 / steps as f64;
+                points.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        points.push(*corners.last().unwrap());
+
+        Stroke {
+            id: "outline".to_string(),
+            points: points
+                .into_iter()
+                .enumerate()
+                .map(|(i, (x, y))| Point {
+                    x: x + (i as f64 * 1.7).sin() * 1.5,
+                    y: y + (i as f64 * 2.3).cos() * 1.5,
+                    pressure: None,
+                    timestamp: i as u64,
+                })
+                .collect(),
+            color: "#000000".to_string(),
+            width: 2.0,
+            tool: "pen".to_string(),
+        }
+    }
+
+    /// `outline_stroke` with a chosen wobble amplitude.
+    fn outline_stroke_with(corners: &[(f64, f64)], wobble: f64) -> Stroke {
+        let mut stroke = outline_stroke(corners);
+        let clean = outline_stroke_clean(corners);
+        for (p, c) in stroke.points.iter_mut().zip(clean) {
+            p.x = c.0 + (p.x - c.0) / 1.5 * wobble;
+            p.y = c.1 + (p.y - c.1) / 1.5 * wobble;
+        }
+        stroke
+    }
+
+    fn outline_stroke_clean(corners: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let mut points = Vec::new();
+        for pair in corners.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            for i in 0..30 {
+                let t = i as f64 / 30.0;
+                points.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        points.push(*corners.last().unwrap());
+        points
+    }
+
+    /// A closed polygon through `vertices`, started at vertex `k` — or, when
+    /// `mid_edge`, halfway along the edge after it — and closed back there.
+    fn polygon_from(vertices: &[(f64, f64)], k: usize, mid_edge: bool) -> Vec<(f64, f64)> {
+        let n = vertices.len();
+        let mut ring: Vec<(f64, f64)> = (0..n).map(|i| vertices[(k + i) % n]).collect();
+        if mid_edge {
+            let (a, b) = (ring[0], ring[1 % n]);
+            let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            ring.rotate_left(1);
+            ring.insert(0, mid);
+        }
+        ring.push(ring[0]);
+        ring
+    }
+
+    #[test]
+    fn test_shapes_classify_wherever_the_stroke_starts() {
+        let scale_and_shift = |v: &[(f64, f64)], k: f64| -> Vec<(f64, f64)> {
+            v.iter().map(|&(x, y)| (20.0 + x * k, 20.0 + y * k)).collect()
+        };
+        let cases: [(&str, Vec<(f64, f64)>, ShapeType); 4] = [
+            ("rectangle", vec![(0.0, 0.0), (200.0, 0.0), (200.0, 120.0), (0.0, 120.0)], ShapeType::Rectangle),
+            ("square", vec![(0.0, 0.0), (150.0, 0.0), (150.0, 150.0), (0.0, 150.0)], ShapeType::Rectangle),
+            ("diamond", vec![(100.0, 0.0), (200.0, 80.0), (100.0, 160.0), (0.0, 80.0)], ShapeType::Diamond),
+            ("triangle", vec![(100.0, 0.0), (200.0, 160.0), (0.0, 160.0)], ShapeType::Triangle),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, vertices, expected) in &cases {
+            for size in [0.4, 1.0, 2.5] {
+                let v = scale_and_shift(vertices, size);
+                for k in 0..v.len() {
+                    for mid_edge in [false, true] {
+                        for wobble in [0.0, 2.5] {
+                            let got = single_type(outline_stroke_with(&polygon_from(&v, k, mid_edge), wobble));
+                            if &got != expected {
+                                failures.push(format!(
+                                    "{} x{} from vertex {} (mid_edge={}, wobble={}): got {:?}",
+                                    name, size, k, mid_edge, wobble, got
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Curves: start anywhere around the circle / ellipse.
+        for (rx, ry, expected) in [(70.0, 70.0, ShapeType::Circle), (110.0, 45.0, ShapeType::Ellipse)] {
+            for start in [0.0, 0.8, 2.0, 4.4] {
+                let pts: Vec<(f64, f64)> = (0..=40)
+                    .map(|i| {
+                        let t = start + i as f64 / 40.0 * 2.0 * PI;
+                        (150.0 + rx * t.cos(), 100.0 + ry * t.sin())
+                    })
+                    .collect();
+                let got = single_type(outline_stroke(&pts));
+                if got != expected {
+                    failures.push(format!("{}x{} from {}: got {:?}", rx, ry, start, got));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} misclassified:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    fn single_type(stroke: Stroke) -> ShapeType {
+        let shapes = detect_shapes(&[stroke]);
+        assert_eq!(shapes.len(), 1);
+        shapes[0].shape_type.clone()
+    }
+
+    #[test]
+    fn test_diamond_from_one_stroke() {
+        // Square, wide and tall diamonds, each started at a different corner.
+        let square = [(100.0, 0.0), (200.0, 100.0), (100.0, 200.0), (0.0, 100.0), (100.0, 0.0)];
+        let wide = [(0.0, 60.0), (120.0, 0.0), (240.0, 60.0), (120.0, 120.0), (0.0, 60.0)];
+        let tall = [(60.0, 200.0), (0.0, 100.0), (60.0, 0.0), (120.0, 100.0), (60.0, 200.0)];
+        for corners in [&square[..], &wide[..], &tall[..]] {
+            assert_eq!(single_type(outline_stroke(corners)), ShapeType::Diamond, "{:?}", corners);
+        }
+    }
+
+    #[test]
+    fn test_diamond_check_leaves_other_shapes_alone() {
+        let rect = [(0.0, 0.0), (200.0, 0.0), (200.0, 120.0), (0.0, 120.0), (0.0, 0.0)];
+        assert_eq!(single_type(outline_stroke(&rect)), ShapeType::Rectangle);
+
+        let square = [(0.0, 0.0), (150.0, 0.0), (150.0, 150.0), (0.0, 150.0), (0.0, 0.0)];
+        assert_eq!(single_type(outline_stroke(&square)), ShapeType::Rectangle);
+
+        // Also fills half its box, but its corners are not at the four sides.
+        let triangle = [(100.0, 0.0), (200.0, 160.0), (0.0, 160.0), (100.0, 0.0)];
+        assert_eq!(single_type(outline_stroke(&triangle)), ShapeType::Triangle);
+
+        let circle: Vec<(f64, f64)> = (0..=40)
+            .map(|i| {
+                let t = i as f64 / 40.0 * 2.0 * PI;
+                (100.0 + 70.0 * t.cos(), 100.0 + 70.0 * t.sin())
+            })
+            .collect();
+        assert_eq!(single_type(outline_stroke(&circle)), ShapeType::Circle);
+    }
+
+    #[test]
+    fn test_diamond_from_four_strokes() {
+        let strokes = vec![
+            line_stroke("a", (100.0, 0.0), (200.0, 80.0)),
+            line_stroke("b", (200.0, 80.0), (100.0, 160.0)),
+            line_stroke("c", (100.0, 160.0), (0.0, 80.0)),
+            line_stroke("d", (0.0, 80.0), (100.0, 0.0)),
+        ];
+
+        let shapes = detect_shapes(&strokes);
+
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].shape_type, ShapeType::Diamond);
     }
 
     #[test]
